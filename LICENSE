@@ -1,0 +1,27 @@
+Creative Commons Attribution-NonCommercial 4.0 International (CC-BY-NC-4.0)
+
+Copyright (c) 2026 Khaled Eltokhy
+
+This repository (source code, documentation, examples, and configuration) and
+the accompanying Weave-8B model weights are licensed under the Creative Commons
+Attribution-NonCommercial 4.0 International Public License ("CC-BY-NC-4.0").
+
+Full legal text:
+https://creativecommons.org/licenses/by-nc/4.0/legalcode
+
+Summary of Terms:
+- Permitted: Academic, personal, and non-commercial research, evaluation,
+  adaptation, and redistribution with attribution, strictly for non-commercial
+  purposes.
+- Prohibited without a separate commercial license: Any commercial use,
+  including commercial products, internal commercial deployment, hosted
+  commercial APIs or serving, or commercial model distillation/training.
+- No Warranties: Provided "as is" without warranty of any kind.
+
+Commercial Licensing:
+For commercial use or enterprise licensing inquiries, please contact the author.
+
+Third-Party Attribution:
+Weave-8B model weights are derived from Qwen/Qwen3-Embedding-8B, licensed under
+the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0),
+modified with merged relational weights and custom relational heads.

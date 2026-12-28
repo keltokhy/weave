@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "weave-ai"
+version = "0.1.0"
+description = "Weave: A Large Relational Model — N items to calibrated N x N relationship matrices in one forward pass"
+readme = "README.md"
+license = { text = "CC-BY-NC-4.0" }
+requires-python = ">=3.10"
+keywords = [
+    "relational-ai",
+    "entity-resolution",
+    "matching",
+    "ranking",
+    "stance-detection",
+    "hodge-decomposition",
+    "choo-siow",
+    "qwen3",
+]
+dependencies = [
+    "torch>=2.6.0",
+    "transformers>=4.51.0",
+    "peft>=0.14.0",
+    "safetensors>=0.4.5",
+    "huggingface_hub>=0.29.0",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+weave = "weave.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/weave"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
