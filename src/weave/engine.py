@@ -45,11 +45,62 @@ def _default_max_native_tokens(device: torch.device | str | None = None) -> int:
         try:
             idx = dev.index if dev.index is not None else torch.cuda.current_device()
             total_gb = torch.cuda.get_device_properties(idx).total_memory / (1024 ** 3)
-            if total_gb >= 64.0:
+            if total_gb >= 44.0:
                 return 32768
         except Exception:
             pass
     return 16000
+
+
+_FLEX_SEQ_BUCKETS: tuple[int, ...] = (
+    1024,
+    2048,
+    4096,
+    8192,
+    12288,
+    16384,
+    20480,
+    24576,
+    32768,
+    40960,
+    49152,
+)
+
+
+def _pad_batch_for_flex(batch: Any, pad_token_id: int) -> Any:
+    """Bucket-pad packed sequence length T to prevent FlexAttention recompilation storms."""
+    seq_len = int(batch.input_ids.shape[1])
+    if seq_len <= 512:
+        return batch
+    target_t = seq_len
+    for bkt in _FLEX_SEQ_BUCKETS:
+        if seq_len <= bkt:
+            target_t = bkt
+            break
+    else:
+        target_t = ((seq_len + 4095) // 4096) * 4096
+    pad = target_t - seq_len
+    if pad <= 0:
+        return batch
+    bsz = batch.input_ids.shape[0]
+    dev = batch.input_ids.device
+    batch.input_ids = torch.cat(
+        [batch.input_ids, torch.full((bsz, pad), int(pad_token_id), dtype=batch.input_ids.dtype, device=dev)],
+        dim=1,
+    )
+    batch.position_ids = torch.cat(
+        [batch.position_ids, torch.zeros((bsz, pad), dtype=batch.position_ids.dtype, device=dev)],
+        dim=1,
+    )
+    batch.segment_ids = torch.cat(
+        [batch.segment_ids, torch.full((bsz, pad), -1, dtype=batch.segment_ids.dtype, device=dev)],
+        dim=1,
+    )
+    batch.cross_key_valid = torch.cat(
+        [batch.cross_key_valid, torch.zeros((bsz, pad), dtype=batch.cross_key_valid.dtype, device=dev)],
+        dim=1,
+    )
+    return batch
 
 
 def _resolve_mode(mode: str, model: WeaveModel | None = None) -> tuple[int, bool, bool]:
@@ -1151,6 +1202,11 @@ class Weave:
             max_item_tokens=self.max_item_tokens,
             pool_token_id=self.pool_token_id,
         ).to(self.device)
+        if getattr(self.model, "_use_flex_attention", False) and self.device.type == "cuda":
+            pad_id = getattr(self.tokenizer, "pad_token_id", None)
+            if pad_id is None:
+                pad_id = self.pool_token_id if self.pool_token_id is not None else 0
+            packed = _pad_batch_for_flex(packed, int(pad_id))
         out = self.model(
             packed,
             loop_steps=int(steps),
@@ -1650,7 +1706,11 @@ class Weave:
         n_passes: int = 3,
         progress: ProgressFn | None = None,
     ) -> Relation:
-        """Match rows between `left` and `right` (`1:1` Choo-Siow, `n:1`, or `n:m`), leaving non-matches unmatched."""
+        """Match rows between `left` and `right` (`1:1` Choo-Siow, `n:1`, or `n:m`), leaving non-matches unmatched.
+
+        Use `cardinality="n:1"` when each left item maps to at most one primary right source (preserves
+        per-row ranking monotonically with raw scores without penalizing shared hub/parent right nodes).
+        """
         t0 = time.perf_counter()
         eff_max_tokens = _default_max_native_tokens(self.device) if max_native_tokens is None else int(max_native_tokens)
         eff_in_strategy = _validate_strategy(strategy)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import math
 import types
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -621,6 +622,20 @@ def _make_weave_qwen3_attn_forward(orig_forward, enable_cross: bool):
                         ckv_s: torch.BoolTensor | None = None,
                     ) -> torch.Tensor:
                         b_s, _, t_s, _ = q_s.shape
+                        if (
+                            self.training
+                            and torch.is_grad_enabled()
+                            and t_s >= 4096
+                            and not getattr(self, "_warned_fast_dense_train", False)
+                        ):
+                            self._warned_fast_dense_train = True
+                            warnings.warn(
+                                f"Weave attention backend 'fast_dense' is running with gradients enabled at T={t_s} tokens. "
+                                "Because query chunks are not checkpointed inside attention, training long rooms with 'fast_dense' "
+                                "can consume excessive VRAM. On CUDA, prefer model.set_flex_attention(True) with bucketed padding.",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
                         if use_ssmax and ltf_s is not None and lkl_s is not None:
                             lt_s = ltf_s[:, None, :, None]
                             mult_q = torch.exp(1.5 * torch.tanh(ssmax_s.float().view(1, -1, 1, 1) * lt_s / 1.5))
@@ -2935,6 +2950,7 @@ class WeaveModel(nn.Module):
                     {
                         "cardinality": card,
                         "raw_scores": scores_lr,
+                        "raw_net_logits": logw,
                         "nm_net_logits": self.calibrate_link_nm_logits(logw, detach_bias=True),
                         "log_p_ij": log_p_ij,
                         "log_p_unmatched_left": log_p_i0,
@@ -2952,6 +2968,7 @@ class WeaveModel(nn.Module):
                     {
                         "cardinality": card,
                         "raw_scores": scores_lr,
+                        "raw_net_logits": scores_lr - ul[:, None],
                         "nm_net_logits": self.calibrate_link_nm_logits(scores_lr - ul[:, None] - ur[None, :], detach_bias=True),
                         "log_p_ij": log_probs[:, :nr],
                         "log_p_unmatched_left": log_probs[:, nr],

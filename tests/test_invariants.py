@@ -264,3 +264,64 @@ def test_hint_and_contextual_upgrades_permutation_equivariance():
             diff = (o1[key][0][p_idx][:, p_idx] - o2[key][0]).abs().max().item()
             assert diff < 1e-4, f"Permutation error on {key}: {diff}"
 
+
+def test_flex_bucket_padding_parity_and_link_raw_net_logits():
+    from weave.engine import _pad_batch_for_flex
+
+    torch.manual_seed(23)
+    qcfg = Qwen3Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+    )
+    backbone = Qwen3Model(qcfg).float()
+    wcfg = WeaveConfig(
+        hidden_size=64,
+        pair_dim=32,
+        num_pairformer_layers=1,
+        dropout=0.0,
+        cross_start_layer=2,
+        use_analytic_gqa_sink=True,
+        immutable_header=True,
+        use_scalable_softmax=True,
+    )
+    model = WeaveModel(backbone, wcfg, patch_backbone=True).float().eval()
+    model.set_attention_backend("fast_dense")
+
+    # Sequence > 512 triggers bucket padding to 1024; verify exact numerical parity.
+    lens = [110, 110, 110, 110, 110]
+    b_unpadded = _make_batch([5], [lens], mode_id=3)
+    assert b_unpadded.input_ids.shape[1] > 512
+    b_padded = _make_batch([5], [lens], mode_id=3)
+    b_padded.input_ids.copy_(b_unpadded.input_ids)
+    b_padded = _pad_batch_for_flex(b_padded, pad_token_id=0)
+    assert b_padded.input_ids.shape[1] == 1024
+    with torch.no_grad():
+        o_raw = model(b_unpadded)
+        o_pad = model(b_padded)
+        for key in ("same_logits", "order_logits", "edge_logits"):
+            diff = (o_raw[key] - o_pad[key]).abs().max().item()
+            assert diff < 1e-5, f"Bucket padding drift on {key}: {diff}"
+
+    # Verify raw_net_logits is emitted consistently across 1:1, n:1, and n:m.
+    for card in ("1:1", "n:1", "n:m"):
+        bl = _make_batch([5], [[6, 5, 4, 6, 5]], mode_id=1)
+        bl.n_left = [2]
+        bl.n_right = [3]
+        bl.link_cardinalities = [card]
+        bl.item_sides[0, :2] = 0
+        bl.item_sides[0, 2:5] = 1
+        with torch.no_grad():
+            out = model(bl)
+        lo = out["link_outputs"][0]
+        assert lo is not None and "raw_net_logits" in lo
+        ul = out["link_unmatched_left"][0, :2].float()
+        ur = out["link_unmatched_right"][0, 2:5].float()
+        expected = lo["raw_scores"] - ul[:, None] if card == "n:1" else lo["raw_scores"] - ul[:, None] - ur[None, :]
+        assert (lo["raw_net_logits"] - expected).abs().max().item() < 1e-5
+
+
