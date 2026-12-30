@@ -172,6 +172,154 @@ def _build_chunked_flex_block_mask(
     )
 
 
+def _build_fast_block_masks_dense_flags(
+    segment_ids: torch.LongTensor,
+    cross_key_valid: torch.BoolTensor,
+    has_foreign: torch.BoolTensor,
+    *,
+    immutable_header: bool = False,
+    blk_sz: int = 128,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    bsz, seq_len = segment_ids.shape
+    device = segment_ids.device
+    n_blks = (seq_len + blk_sz - 1) // blk_sz
+    t_pad = n_blks * blk_sz
+    pad_len = t_pad - seq_len
+    full_sum = blk_sz * blk_sz
+    min_q_seg = 1 if immutable_header else 0
+
+    if pad_len > 0:
+        seg_p = F.pad(segment_ids, (0, pad_len), value=-2)
+        ckv_p = F.pad(cross_key_valid, (0, pad_len), value=False)
+        hf_p = F.pad(has_foreign, (0, pad_len), value=True)
+        inb_p = F.pad(torch.ones((bsz, seq_len), dtype=torch.bool, device=device), (0, pad_len), value=False)
+    else:
+        seg_p = segment_ids
+        ckv_p = cross_key_valid
+        hf_p = has_foreign
+        inb_p = torch.ones((bsz, seq_len), dtype=torch.bool, device=device)
+
+    seg_b = seg_p.view(bsz, n_blks, blk_sz)
+    ckv_b = ckv_p.view(bsz, n_blks, blk_sz)
+    hf_b = hf_p.view(bsz, n_blks, blk_sz)
+    inb_b = inb_p.view(bsz, n_blks, blk_sz)
+
+    q_ctx_ok = inb_b & (seg_b >= min_q_seg)
+    k_ctx_ok = inb_b & ckv_b
+    q_ctx_all = q_ctx_ok.all(dim=-1)
+    q_ctx_any = q_ctx_ok.any(dim=-1)
+    k_ctx_all = k_ctx_ok.all(dim=-1)
+    k_ctx_any = k_ctx_ok.any(dim=-1)
+
+    big = 1 << 29
+    q_c_min = torch.where(q_ctx_ok, seg_b, big).amin(dim=-1)
+    q_c_max = torch.where(q_ctx_ok, seg_b, -big).amax(dim=-1)
+    k_c_min = torch.where(k_ctx_ok, seg_b, big).amin(dim=-1)
+    k_c_max = torch.where(k_ctx_ok, seg_b, -big).amax(dim=-1)
+
+    disjoint_ctx = (q_c_max[:, :, None] < k_c_min[:, None, :]) | (q_c_min[:, :, None] > k_c_max[:, None, :])
+    diag_blk = torch.eye(n_blks, dtype=torch.bool, device=device).unsqueeze(0)
+
+    ctx_known_full = (~diag_blk) & q_ctx_all[:, :, None] & k_ctx_all[:, None, :] & disjoint_ctx
+    same_single_ctx = (
+        q_ctx_any[:, :, None]
+        & k_ctx_any[:, None, :]
+        & (q_c_min[:, :, None] == q_c_max[:, :, None])
+        & (k_c_min[:, None, :] == k_c_max[:, None, :])
+        & (q_c_min[:, :, None] == k_c_min[:, None, :])
+    )
+    ctx_known_empty = (~diag_blk) & ((~q_ctx_any[:, :, None]) | (~k_ctx_any[:, None, :]) | same_single_ctx)
+    ctx_ambig = ~(ctx_known_full | ctx_known_empty)
+
+    ctx_full = ctx_known_full.to(torch.int8)
+    ctx_part = torch.zeros_like(ctx_full)
+    ab, aqb, akb = torch.nonzero(ctx_ambig, as_tuple=True)
+    if ab.numel() > 0:
+        sq_a = seg_b[ab, aqb]
+        sk_a = seg_b[ab, akb]
+        inb_q = inb_b[ab, aqb]
+        inb_k = inb_b[ab, akb]
+        ckv_a = k_ctx_ok[ab, akb]
+        hf_a = hf_b[ab, aqb]
+        is_for_a = (
+            (inb_q & (sq_a >= min_q_seg))[:, :, None]
+            & (sq_a[:, :, None] != sk_a[:, None, :])
+            & ckv_a[:, None, :]
+        )
+        same_pos = (aqb == akb)[:, None, None] & torch.eye(blk_sz, dtype=torch.bool, device=device).unsqueeze(0)
+        diag_fb = (inb_q[:, :, None] & inb_k[:, None, :]) & (~hf_a[:, :, None]) & same_pos
+        m_a = is_for_a | diag_fb
+        s_a = m_a.sum(dim=(1, 2))
+        ctx_full[ab, aqb, akb] = (s_a == full_sum).to(torch.int8)
+        ctx_part[ab, aqb, akb] = ((s_a > 0) & (s_a < full_sum)).to(torch.int8)
+
+    qb_ix = torch.arange(n_blks, device=device)[:, None]
+    kb_ix = torch.arange(n_blks, device=device)[None, :]
+    upper_blk = (kb_ix > qb_ix).unsqueeze(0).expand(bsz, -1, -1)
+    lower_blk = (kb_ix < qb_ix).unsqueeze(0).expand(bsz, -1, -1)
+
+    k_own_ok = inb_b & (seg_b >= 0)
+    k_own_any = k_own_ok.any(dim=-1)
+    k_own_all = k_own_ok.all(dim=-1)
+    k_all_hdr = (inb_b & (seg_b == 0)).all(dim=-1)
+    k_any_hdr = (inb_b & (seg_b == 0)).any(dim=-1)
+    q_all_inb = inb_b.all(dim=-1)
+    q_any_inb = inb_b.any(dim=-1)
+
+    k_pos_ok = inb_b & (seg_b > 0)
+    k_pos_any = k_pos_ok.any(dim=-1)
+    q_pos_ok = inb_b & (seg_b >= 0)
+    q_pos_any = q_pos_ok.any(dim=-1)
+
+    q_o_min = torch.where(q_pos_ok, seg_b, big).amin(dim=-1)
+    q_o_max = torch.where(q_pos_ok, seg_b, -big).amax(dim=-1)
+    k_o_min = torch.where(k_pos_ok, seg_b, big).amin(dim=-1)
+    k_o_max = torch.where(k_pos_ok, seg_b, -big).amax(dim=-1)
+
+    disjoint_pos = (~q_pos_any[:, :, None]) | (~k_pos_any[:, None, :]) | (
+        (q_o_max[:, :, None] < k_o_min[:, None, :]) | (q_o_min[:, :, None] > k_o_max[:, None, :])
+    )
+    own_known_empty = upper_blk | (
+        lower_blk & ((~q_any_inb[:, :, None]) | (~k_own_any[:, None, :]) | ((~k_any_hdr[:, None, :]) & disjoint_pos))
+    )
+    same_single_own = (
+        q_all_inb[:, :, None]
+        & k_own_all[:, None, :]
+        & (seg_b.amin(dim=-1)[:, :, None] >= 0)
+        & (q_o_min[:, :, None] == q_o_max[:, :, None])
+        & (~k_any_hdr[:, None, :])
+        & (k_o_min[:, None, :] == k_o_max[:, None, :])
+        & (q_o_min[:, :, None] == k_o_min[:, None, :])
+    )
+    own_known_full = lower_blk & q_all_inb[:, :, None] & (k_all_hdr[:, None, :] | same_single_own)
+    own_ambig = ~(own_known_empty | own_known_full)
+
+    own_full = own_known_full.to(torch.int8)
+    own_part = torch.zeros_like(own_full)
+    ab_o, aqb_o, akb_o = torch.nonzero(own_ambig, as_tuple=True)
+    if ab_o.numel() > 0:
+        sq_a = seg_b[ab_o, aqb_o]
+        sk_a = seg_b[ab_o, akb_o]
+        inb_q = inb_b[ab_o, aqb_o]
+        inb_k = inb_b[ab_o, akb_o]
+        blk_off = torch.arange(blk_sz, device=device)[None, :]
+        q_abs = aqb_o[:, None] * blk_sz + blk_off
+        k_abs = akb_o[:, None] * blk_sz + blk_off
+        valid_cell = inb_q[:, :, None] & inb_k[:, None, :]
+        m_a = valid_cell & (
+            (
+                ((sk_a[:, None, :] >= 0) & ((sq_a[:, :, None] == sk_a[:, None, :]) | (sk_a[:, None, :] == 0)))
+                & (k_abs[:, None, :] <= q_abs[:, :, None])
+            )
+            | (k_abs[:, None, :] == q_abs[:, :, None])
+        )
+        s_a = m_a.sum(dim=(1, 2))
+        own_full[ab_o, aqb_o, akb_o] = (s_a == full_sum).to(torch.int8)
+        own_part[ab_o, aqb_o, akb_o] = ((s_a > 0) & (s_a < full_sum)).to(torch.int8)
+
+    return (own_part.unsqueeze(1), own_full.unsqueeze(1)), (ctx_part.unsqueeze(1), ctx_full.unsqueeze(1))
+
+
 def _build_weave_flex_ctx(
     segment_ids: torch.LongTensor,
     cross_key_valid: torch.BoolTensor,
@@ -194,30 +342,30 @@ def _build_weave_flex_ctx(
         sk = seg_ids[b, kv_idx]
         return ((sk >= 0) & ((sq == sk) | (sk == 0)) & (kv_idx <= q_idx)) | (q_idx == kv_idx)
 
-    k_idx_all = torch.arange(seq_len, device=device)[None, None, :]
-
-    def _own_rows(q0: int, q1: int) -> torch.Tensor:
-        q_ix = torch.arange(q0, q1, device=device)[None, :, None]
-        sq_c = seg_ids[:, q0:q1, None]
-        sk_c = seg_ids[:, None, :]
-        return (((sk_c >= 0) & ((sq_c == sk_c) | (sk_c == 0))) & (k_idx_all <= q_ix)) | (k_idx_all == q_ix)
-
-    own_bm = _build_chunked_flex_block_mask(_own_rows, own_mask_mod, bsz, seq_len, seq_len, device)
-
     def ctx_gqa_mask_mod(b, h, q_idx, kv_idx):
         sq = seg_ids[b, q_idx]
         sk = seg_ids[b, kv_idx]
         is_for = (sq >= min_q_seg) & (sk != sq) & cross_valid[b, kv_idx]
         return is_for | ((~has_foreign_c[b, q_idx]) & (q_idx == kv_idx))
 
-    def _ctx_gqa_rows(q0: int, q1: int) -> torch.Tensor:
-        q_ix = torch.arange(q0, q1, device=device)[None, :, None]
-        sq_c = seg_ids[:, q0:q1, None]
-        sk_c = seg_ids[:, None, :]
-        is_for = (sq_c >= min_q_seg) & (sk_c != sq_c) & cross_valid[:, None, :]
-        return is_for | ((~has_foreign_c[:, q0:q1, None]) & (k_idx_all == q_ix))
-
-    ctx_bm = _build_chunked_flex_block_mask(_ctx_gqa_rows, ctx_gqa_mask_mod, bsz, seq_len, seq_len, device)
+    blk_sz = int(_FLEX_DEFAULT_SPARSE_BLOCK_SIZE)
+    if _flex_sparse_from_dense_blocks is not None and seq_len > 0:
+        own_flags, ctx_flags = _build_fast_block_masks_dense_flags(
+            seg_ids,
+            cross_valid,
+            has_foreign_c,
+            immutable_header=immutable_header,
+            blk_sz=blk_sz,
+        )
+        own_bm = _flex_sparse_from_dense_blocks(
+            own_flags, own_mask_mod, (seq_len, seq_len), blk_sz, blk_sz
+        )
+        ctx_bm = _flex_sparse_from_dense_blocks(
+            ctx_flags, ctx_gqa_mask_mod, (seq_len, seq_len), blk_sz, blk_sz
+        )
+    else:
+        own_bm = _flex_create_block_mask(own_mask_mod, B=bsz, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=device)
+        ctx_bm = _flex_create_block_mask(ctx_gqa_mask_mod, B=bsz, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=device)
 
     return {
         "own_block_mask": own_bm,
@@ -230,6 +378,29 @@ def _build_weave_flex_ctx(
         "has_foreign": has_foreign_c,
         "flex_calls": [0],
     }
+
+
+def _make_fast_flex_score_mod(
+    seg_safe: torch.LongTensor,
+    pair_grid: torch.Tensor | None,
+    lb_kv: torch.Tensor | None,
+):
+    if pair_grid is None and lb_kv is None:
+        return None
+    pgrid = _pad_pair_grid_bucket(pair_grid).contiguous() if pair_grid is not None else None
+    seg_idx = seg_safe.clamp(max=pgrid.shape[1] - 1) if pgrid is not None else seg_safe
+
+    def score_mod_gqa(score, b, h, q_idx, kv_idx):
+        out = score
+        if lb_kv is not None:
+            out = out - lb_kv[b, h, kv_idx].to(out.dtype)
+        if pgrid is not None:
+            sq = seg_idx[b, q_idx]
+            sk = seg_idx[b, kv_idx]
+            out = out + pgrid[b, sq, sk].to(out.dtype)
+        return out
+
+    return score_mod_gqa
 
 
 def _make_pair_bias_score_mod(
@@ -766,23 +937,29 @@ def _make_weave_qwen3_attn_forward(orig_forward, enable_cross: bool):
                             row_outs.append(out_b)
                         ctx_out = row_outs[0] if len(row_outs) == 1 else torch.cat(row_outs, dim=0)
                 elif weave_flex_ctx is not None:
+                    log_tf = weave_flex_ctx["log_t_foreign"][:, None, :]
+                    log_kl = weave_flex_ctx["log_key_len"][:, None, :]
+                    k_null_h = self.weave_null_key.float().unsqueeze(0)
+                    s_0 = (q_raw.float() * k_null_h).sum(dim=-1) * self.scaling
+                    if use_ssmax and ssmax_s is not None and len_b is not None:
+                        mult_q = torch.exp(1.5 * torch.tanh(ssmax_s.float().view(1, -1, 1) * log_tf / 1.5))
+                        q_ctx = (q_raw.float() * mult_q.unsqueeze(-1)).to(q_raw.dtype)
+                        s_0 = s_0 * mult_q
+                        lb_kv: torch.Tensor | None = (
+                            (len_b.float().view(1, -1, 1) * log_kl).to(q_raw.dtype).contiguous()
+                        )
+                    else:
+                        q_ctx = q_raw
+                        lb_kv = None
+                    if null_cnt_p is not None and null_bias_p is not None:
+                        s_0 = s_0 + null_cnt_p.float().view(1, -1, 1) * log_tf - null_bias_p.float().view(1, -1, 1)
+
                     pair_grid: torch.Tensor | None = None
                     for _pg in (loop_bias, evo_bias):
                         if _pg is not None:
-                            pair_grid = _pg if pair_grid is None else (pair_grid + _pg)
-                    need_smod = (pair_grid is not None) or use_ssmax
-                    smod = (
-                        _make_pair_bias_score_mod(
-                            weave_flex_ctx["seg_safe"],
-                            pair_grid,
-                            ssmax_scale=ssmax_s,
-                            len_bias=len_b,
-                            log_t_foreign=weave_flex_ctx["log_t_foreign"],
-                            log_key_len=weave_flex_ctx["log_key_len"],
-                        )
-                        if need_smod
-                        else None
-                    )
+                            _pg_c = _pg.to(q_raw.dtype)
+                            pair_grid = _pg_c if pair_grid is None else (pair_grid + _pg_c)
+                    smod = _make_fast_flex_score_mod(weave_flex_ctx["seg_safe"], pair_grid, lb_kv)
                     ctx_kind = (
                         "ctx_gqa_lse_bias"
                         if pair_grid is not None
@@ -790,7 +967,7 @@ def _make_weave_qwen3_attn_forward(orig_forward, enable_cross: bool):
                     )
                     ctx_fn = _get_flex_attn(ctx_kind)
                     o_f, lse_f = ctx_fn(
-                        q_raw,
+                        q_ctx,
                         k_raw,
                         v_states,
                         score_mod=smod,
@@ -800,14 +977,6 @@ def _make_weave_qwen3_attn_forward(orig_forward, enable_cross: bool):
                         return_lse=True,
                     )
                     weave_flex_ctx["flex_calls"][0] += 1
-                    k_null_h = self.weave_null_key.float().unsqueeze(0)
-                    s_0 = (q_raw.float() * k_null_h).sum(dim=-1) * self.scaling
-                    log_tf = weave_flex_ctx["log_t_foreign"][:, None, :]
-                    if use_ssmax and ssmax_s is not None:
-                        mult_q = torch.exp(1.5 * torch.tanh(ssmax_s.float().view(1, -1, 1) * log_tf / 1.5))
-                        s_0 = s_0 * mult_q
-                    if null_cnt_p is not None and null_bias_p is not None:
-                        s_0 = s_0 + null_cnt_p.float().view(1, -1, 1) * log_tf - null_bias_p.float().view(1, -1, 1)
                     has_f = weave_flex_ctx["has_foreign"][:, None, :].float()
                     alpha_f = (torch.sigmoid(lse_f.float() - s_0) * has_f).unsqueeze(-1).to(o_f.dtype)
                     ctx_out = o_f * alpha_f
@@ -1561,7 +1730,7 @@ class PhrasePairCrossScorer(nn.Module):
         e_pos = neg_pos.scatter_reduce(1, seg_clamped, torch.where(is_item_tok, tok_pos, -1), reduce="amax", include_self=True)
         raw_lens = (e_pos - s_pos + 1).clamp(min=0) * item_mask.long()
         eff_lens = torch.where(raw_lens > 1, raw_lens - 1, raw_lens)
-        if torch.compiler.is_compiling():
+        if self.training or torch.compiler.is_compiling():
             k_bins = min(self.max_bins, max(1, seq_len))
         else:
             k_bins = min(self.max_bins, max(1, int(eff_lens.max().item())))
@@ -1894,6 +2063,27 @@ class IntrinsicPairBranch(nn.Module):
         d_pres = self.pres_res_head(feat).squeeze(-1) * pm
         d_sign = self.sign_res_head(feat).squeeze(-1) * pm
         return d_pres, d_sign
+
+
+def _resolve_dialable_cross_start(
+    batch: PackedRelationalBatch,
+    split_l: int,
+) -> tuple[int, torch.BoolTensor | None]:
+    bsz, max_n = batch.item_mask.shape
+    if max_n <= 4:
+        return 0, None
+    if batch.n_left and len(batch.n_left) == bsz:
+        n_rights = batch.n_right if (batch.n_right and len(batch.n_right) == bsz) else [0] * bsz
+        small_flags = [(int(nl) + int(nr or 0)) <= 4 for nl, nr in zip(batch.n_left, n_rights)]
+        if not any(small_flags):
+            return split_l, None
+        if all(small_flags):
+            return 0, None
+        return 0, torch.tensor(small_flags, dtype=torch.bool, device=batch.item_mask.device)
+    small = batch.item_mask.sum(dim=1) <= 4
+    eff_cross_start = 0 if bool(small.any()) else split_l
+    early_mask = small if (eff_cross_start < split_l and not bool(small.all())) else None
+    return eff_cross_start, early_mask
 
 
 class WeaveModel(nn.Module):
@@ -2726,9 +2916,10 @@ class WeaveModel(nn.Module):
         enable_latent_loop: bool = True,
         enable_matrix_recycle: bool = True,
         active_cross_start: int | None = None,
+        *,
+        active_verbs: frozenset[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         n_steps = max(1, int(loop_steps))
-        use_agqa = bool(self.cfg.use_analytic_gqa_sink)
         own_mask, ctx_mask, flex_ctx, scale_stats = self._attention_inputs(batch)
         split_l = self.get_lower_cache_layer()
         early_mask = None
@@ -2736,10 +2927,7 @@ class WeaveModel(nn.Module):
             if active_cross_start is not None:
                 eff_cross_start: int | None = int(active_cross_start)
             else:
-                small = batch.item_mask.sum(dim=1) <= 4
-                eff_cross_start = 0 if small.any() else split_l
-                if eff_cross_start < split_l and not small.all():
-                    early_mask = small
+                eff_cross_start, early_mask = _resolve_dialable_cross_start(batch, split_l)
         else:
             eff_cross_start = None
 
@@ -2795,10 +2983,17 @@ class WeaveModel(nn.Module):
         )
 
         self._last_flex_calls = int(flex_ctx["flex_calls"][0]) if flex_ctx is not None else 0
+        if active_verbs is None:
+            return self._finalize_heads(
+                batch, hidden, h_hdr, h_items, h_norm, cos_mat, phrase_out,
+                z, sub_feat, direct_sub_score, w_asym_s, direct_order_hint_score,
+                intrinsic_out=intrinsic_out,
+            )
         return self._finalize_heads(
             batch, hidden, h_hdr, h_items, h_norm, cos_mat, phrase_out,
             z, sub_feat, direct_sub_score, w_asym_s, direct_order_hint_score,
             intrinsic_out=intrinsic_out,
+            active_verbs=active_verbs,
         )
 
     def _finalize_heads(
@@ -2816,82 +3011,108 @@ class WeaveModel(nn.Module):
         w_asym_s: torch.Tensor,
         direct_order_hint_score: torch.Tensor,
         intrinsic_out: dict[str, torch.Tensor] | None = None,
+        *,
+        active_verbs: frozenset[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         bsz = hidden.shape[0]
+        want_all = active_verbs is None
+        want_same = want_all or ("same" in active_verbs)
+        want_order = want_all or ("order" in active_verbs)
+        want_edge = want_all or ("edge" in active_verbs)
+        want_signed = want_all or ("signed_edge" in active_verbs) or ("stance" in active_verbs)
+        want_link = want_all or ("link" in active_verbs)
 
         n_items = cos_mat.shape[1]
-        pair_valid_off = (batch.item_mask[:, :, None] & batch.item_mask[:, None, :]) & (
-            ~torch.eye(n_items, dtype=torch.bool, device=cos_mat.device).unsqueeze(0)
-        )
-        yes_m_b = pair_valid_off & (batch.pair_hints == HINT_YES)
-        no_m_b = pair_valid_off & ((batch.pair_hints == HINT_NO) | (batch.pair_hints == HINT_OPPOSE))
-        yes_m_c = yes_m_b.float()
-        no_m_c = no_m_b.float()
-        cnt_yes_c = yes_m_c.sum(dim=(1, 2))
-        cnt_no_c = no_m_c.sum(dim=(1, 2))
-        has_yes_c = (cnt_yes_c > 0).float()
-        has_no_c = (cnt_no_c > 0).float()
-        has_hints_c = ((cnt_yes_c + cnt_no_c) > 0).float()
+        if want_same or want_link:
+            pair_valid_off = (batch.item_mask[:, :, None] & batch.item_mask[:, None, :]) & (
+                ~torch.eye(n_items, dtype=torch.bool, device=cos_mat.device).unsqueeze(0)
+            )
+            yes_m_b = pair_valid_off & (batch.pair_hints == HINT_YES)
+            no_m_b = pair_valid_off & ((batch.pair_hints == HINT_NO) | (batch.pair_hints == HINT_OPPOSE))
+            yes_m_c = yes_m_b.float()
+            no_m_c = no_m_b.float()
+            cnt_yes_c = yes_m_c.sum(dim=(1, 2))
+            cnt_no_c = no_m_c.sum(dim=(1, 2))
+            has_yes_c = (cnt_yes_c > 0).float()
+            has_no_c = (cnt_no_c > 0).float()
+            has_hints_c = ((cnt_yes_c + cnt_no_c) > 0).float()
 
-        mu_yes_cos = (cos_mat * yes_m_c).sum(dim=(1, 2)) / cnt_yes_c.clamp(min=1.0)
-        mu_no_cos = (cos_mat * no_m_c).sum(dim=(1, 2)) / cnt_no_c.clamp(min=1.0)
-        delta_cos = has_yes_c * mu_yes_cos - has_no_c * mu_no_cos
-        cos_hint_feats = torch.stack(
-            [mu_yes_cos * has_yes_c, mu_no_cos * has_no_c, delta_cos, has_yes_c, has_no_c],
-            dim=-1,
-        )
-        c_mod = self.hint_cos_mod(cos_hint_feats)
-        same_scale_eff = self.same_cos_scale * (1.0 + has_hints_c * torch.tanh(c_mod[:, 0])).view(bsz, 1, 1)
-        same_bias_eff = self.same_cos_bias + (has_hints_c * c_mod[:, 1]).view(bsz, 1, 1)
-        link_scale_eff = self.link_cos_scale * (1.0 + has_hints_c * torch.tanh(c_mod[:, 2])).view(bsz, 1, 1)
-        link_bias_eff = self.link_cos_bias + (has_hints_c * c_mod[:, 3]).view(bsz, 1, 1)
+            mu_yes_cos = (cos_mat * yes_m_c).sum(dim=(1, 2)) / cnt_yes_c.clamp(min=1.0)
+            mu_no_cos = (cos_mat * no_m_c).sum(dim=(1, 2)) / cnt_no_c.clamp(min=1.0)
+            delta_cos = has_yes_c * mu_yes_cos - has_no_c * mu_no_cos
+            cos_hint_feats = torch.stack(
+                [mu_yes_cos * has_yes_c, mu_no_cos * has_no_c, delta_cos, has_yes_c, has_no_c],
+                dim=-1,
+            )
+            c_mod = self.hint_cos_mod(cos_hint_feats)
+            same_scale_eff = self.same_cos_scale * (1.0 + has_hints_c * torch.tanh(c_mod[:, 0])).view(bsz, 1, 1)
+            same_bias_eff = self.same_cos_bias + (has_hints_c * c_mod[:, 1]).view(bsz, 1, 1)
+            link_scale_eff = self.link_cos_scale * (1.0 + has_hints_c * torch.tanh(c_mod[:, 2])).view(bsz, 1, 1)
+            link_bias_eff = self.link_cos_bias + (has_hints_c * c_mod[:, 3]).view(bsz, 1, 1)
+        else:
+            same_scale_eff = same_bias_eff = link_scale_eff = link_bias_eff = None
 
-        raw_same = self.head_same(z).squeeze(-1).float()
-        sub_direct_delta = (
-            self.hint_subspace_direct_scale * direct_sub_score
-            + self.hint_subspace_direct_lin(sub_feat).squeeze(-1)
-        ).float()
-        sub_direct_delta = 0.5 * (sub_direct_delta + sub_direct_delta.transpose(1, 2))
-        same_logits = (
-            0.5 * (raw_same + raw_same.transpose(1, 2))
-            + same_scale_eff * cos_mat
-            + same_bias_eff
-            + sub_direct_delta
-        )
+        if want_same:
+            assert same_scale_eff is not None and same_bias_eff is not None
+            raw_same = self.head_same(z).squeeze(-1).float()
+            sub_direct_delta = (
+                self.hint_subspace_direct_scale * direct_sub_score
+                + self.hint_subspace_direct_lin(sub_feat).squeeze(-1)
+            ).float()
+            sub_direct_delta = 0.5 * (sub_direct_delta + sub_direct_delta.transpose(1, 2))
+            same_logits = (
+                0.5 * (raw_same + raw_same.transpose(1, 2))
+                + same_scale_eff * cos_mat
+                + same_bias_eff
+                + sub_direct_delta
+            )
+            same_probs: torch.Tensor | None = torch.sigmoid(same_logits)
+        else:
+            same_logits = None
+            same_probs = None
 
         im_f = batch.item_mask.unsqueeze(-1).float()
         im_cnt = im_f.sum(dim=1, keepdim=True).clamp(min=1.0)
-        raw_order = self.head_order(z).squeeze(-1).float()
-        o_dir = F.normalize(
-            self.order_hdr_proj(self.order_norm(h_hdr)).float()
-            + self.order_hint_to_dir(w_asym_s).float(),
-            p=2,
-            dim=-1,
-        )
-        ok_raw = self.order_item_proj(self.order_norm(h_items)).float()
-        if self.cfg.order_block_center:
-            ok_mean = (ok_raw * im_f).sum(dim=1, keepdim=True) / im_cnt
-            ok = F.normalize(ok_raw - ok_mean, p=2, dim=-1)
+        if want_order:
+            raw_order = self.head_order(z).squeeze(-1).float()
+            o_dir = F.normalize(
+                self.order_hdr_proj(self.order_norm(h_hdr)).float()
+                + self.order_hint_to_dir(w_asym_s).float(),
+                p=2,
+                dim=-1,
+            )
+            ok_raw = self.order_item_proj(self.order_norm(h_items)).float()
+            if self.cfg.order_block_center:
+                ok_mean = (ok_raw * im_f).sum(dim=1, keepdim=True) / im_cnt
+                ok = F.normalize(ok_raw - ok_mean, p=2, dim=-1)
+            else:
+                ok = F.normalize(ok_raw, p=2, dim=-1)
+            o_pot = torch.einsum("bd,bnd->bn", o_dir, ok)
+            order_pot_diff: torch.Tensor | None = o_pot[:, :, None] - o_pot[:, None, :]
+            order_logits: torch.Tensor | None = (
+                0.5 * (raw_order - raw_order.transpose(1, 2))
+                + self.order_direct_scale * order_pot_diff
+                + self.order_hint_direct_scale * direct_order_hint_score
+            )
+            order_probs: torch.Tensor | None = torch.sigmoid(order_logits)
+
+            raw_comp = self.head_comparable(z).squeeze(-1).float()
+            order_comparable_logits: torch.Tensor | None = 0.5 * (raw_comp + raw_comp.transpose(1, 2))
+            order_comparable_probs: torch.Tensor | None = torch.sigmoid(order_comparable_logits)
+
+            pair_mask_f = (batch.item_mask[:, :, None] & batch.item_mask[:, None, :]).float()
+            order_masked = order_logits * pair_mask_f
+            n_valid = batch.item_mask.sum(dim=1).clamp(min=1).float()
+            order_scores: torch.Tensor | None = order_masked.sum(dim=2) / n_valid[:, None]
+            order_grad = (order_scores[:, :, None] - order_scores[:, None, :]) * pair_mask_f
+            order_curl = order_masked - order_grad
+            curl_ratio: torch.Tensor | None = order_curl.flatten(1).norm(dim=1) / (
+                order_masked.flatten(1).norm(dim=1) + 1e-6
+            )
         else:
-            ok = F.normalize(ok_raw, p=2, dim=-1)
-        o_pot = torch.einsum("bd,bnd->bn", o_dir, ok)
-        order_pot_diff = o_pot[:, :, None] - o_pot[:, None, :]
-        order_logits = (
-            0.5 * (raw_order - raw_order.transpose(1, 2))
-            + self.order_direct_scale * order_pot_diff
-            + self.order_hint_direct_scale * direct_order_hint_score
-        )
-
-        raw_comp = self.head_comparable(z).squeeze(-1).float()
-        order_comparable_logits = 0.5 * (raw_comp + raw_comp.transpose(1, 2))
-
-        pair_mask_f = (batch.item_mask[:, :, None] & batch.item_mask[:, None, :]).float()
-        order_masked = order_logits * pair_mask_f
-        n_valid = batch.item_mask.sum(dim=1).clamp(min=1).float()
-        order_scores = order_masked.sum(dim=2) / n_valid[:, None]
-        order_grad = (order_scores[:, :, None] - order_scores[:, None, :]) * pair_mask_f
-        order_curl = order_masked - order_grad
-        curl_ratio = order_curl.flatten(1).norm(dim=1) / (order_masked.flatten(1).norm(dim=1) + 1e-6)
+            order_logits = order_probs = order_pot_diff = None
+            order_comparable_logits = order_comparable_probs = None
+            order_scores = curl_ratio = None
 
         if phrase_out is not None:
             tok_sim_top = phrase_out["tok_sim_top"]
@@ -2902,140 +3123,155 @@ class WeaveModel(nn.Module):
             phrase_pres_delta = torch.zeros_like(cos_mat)
             phrase_sign_delta = torch.zeros_like(cos_mat)
 
-        e_cos_s, e_cos_b = self.edge_cos_film(h_hdr).float().chunk(2, dim=-1)
-        ep_cos_s, ep_cos_b = self.edge_pres_cos_film(h_hdr).float().chunk(2, dim=-1)
-        edge_logits = (
-            self.head_edge(z).squeeze(-1).float()
-            + e_cos_s.view(bsz, 1, 1) * cos_mat
-            + e_cos_b.view(bsz, 1, 1)
-        )
-        edge_pres_logits = (
-            self.head_edge_presence(z).squeeze(-1).float()
-            + ep_cos_s.view(bsz, 1, 1) * cos_mat
-            + ep_cos_b.view(bsz, 1, 1)
-            + phrase_pres_delta
-        )
-        s_raw = self.stance_proj(self.stance_norm(h_items)).float()
-        if self.cfg.stance_block_center:
-            s_mean = (s_raw * im_f).sum(dim=1, keepdim=True) / im_cnt
-            s_vec = F.normalize(s_raw - s_mean, p=2, dim=-1)
-        else:
-            s_vec = F.normalize(s_raw, p=2, dim=-1)
-        s_gate = 1.0 + torch.tanh(self.stance_film(h_hdr).float()).unsqueeze(1)
-        s_mod = F.normalize(s_vec * s_gate, p=2, dim=-1)
-        stance_cos = torch.matmul(s_mod, s_mod.transpose(1, 2))
-        edge_sign_logits = (
-            self.head_edge_sign(z).squeeze(-1).float()
-            + self.stance_scale * stance_cos
-            + self.stance_bias
-            + phrase_sign_delta
-        )
-        if intrinsic_out is not None and self.intrinsic_branch is not None:
-            d_pres_int, d_sign_int = self.intrinsic_branch.compute_signed_deltas(
-                z, intrinsic_out["z_local"], intrinsic_out.get("item_mask", batch.item_mask)
+        if want_edge:
+            e_cos_s, e_cos_b = self.edge_cos_film(h_hdr).float().chunk(2, dim=-1)
+            edge_logits: torch.Tensor | None = (
+                self.head_edge(z).squeeze(-1).float()
+                + e_cos_s.view(bsz, 1, 1) * cos_mat
+                + e_cos_b.view(bsz, 1, 1)
             )
-            edge_pres_logits = edge_pres_logits + d_pres_int
-            edge_sign_logits = edge_sign_logits + d_sign_int
-        p_pres = torch.sigmoid(edge_pres_logits)
-        p_sup_given = torch.sigmoid(edge_sign_logits)
-        signed_edge_probs = torch.stack(
-            [p_pres * p_sup_given, p_pres * (1.0 - p_sup_given), 1.0 - p_pres],
-            dim=-1,
-        )
+            edge_probs: torch.Tensor | None = torch.sigmoid(edge_logits)
+        else:
+            edge_logits = edge_probs = None
 
-        raw_link = (
-            self.head_link(z).squeeze(-1).float()
-            + link_scale_eff * cos_mat
-            + link_bias_eff
-            + (self.hint_subspace_link_scale * direct_sub_score).float()
-        )
-        u_left_all = self.head_unmatched_left(h_items).squeeze(-1).float()
-        u_right_all = self.head_unmatched_right(h_items).squeeze(-1).float()
+        if want_signed:
+            ep_cos_s, ep_cos_b = self.edge_pres_cos_film(h_hdr).float().chunk(2, dim=-1)
+            edge_pres_logits: torch.Tensor | None = (
+                self.head_edge_presence(z).squeeze(-1).float()
+                + ep_cos_s.view(bsz, 1, 1) * cos_mat
+                + ep_cos_b.view(bsz, 1, 1)
+                + phrase_pres_delta
+            )
+            s_raw = self.stance_proj(self.stance_norm(h_items)).float()
+            if self.cfg.stance_block_center:
+                s_mean = (s_raw * im_f).sum(dim=1, keepdim=True) / im_cnt
+                s_vec = F.normalize(s_raw - s_mean, p=2, dim=-1)
+            else:
+                s_vec = F.normalize(s_raw, p=2, dim=-1)
+            s_gate = 1.0 + torch.tanh(self.stance_film(h_hdr).float()).unsqueeze(1)
+            s_mod = F.normalize(s_vec * s_gate, p=2, dim=-1)
+            stance_cos: torch.Tensor | None = torch.matmul(s_mod, s_mod.transpose(1, 2))
+            edge_sign_logits: torch.Tensor | None = (
+                self.head_edge_sign(z).squeeze(-1).float()
+                + self.stance_scale * stance_cos
+                + self.stance_bias
+                + phrase_sign_delta
+            )
+            if intrinsic_out is not None and self.intrinsic_branch is not None:
+                d_pres_int, d_sign_int = self.intrinsic_branch.compute_signed_deltas(
+                    z, intrinsic_out["z_local"], intrinsic_out.get("item_mask", batch.item_mask)
+                )
+                edge_pres_logits = edge_pres_logits + d_pres_int
+                edge_sign_logits = edge_sign_logits + d_sign_int
+            p_pres = torch.sigmoid(edge_pres_logits)
+            p_sup_given = torch.sigmoid(edge_sign_logits)
+            signed_edge_probs: torch.Tensor | None = torch.stack(
+                [p_pres * p_sup_given, p_pres * (1.0 - p_sup_given), 1.0 - p_pres],
+                dim=-1,
+            )
+        else:
+            edge_pres_logits = edge_sign_logits = stance_cos = signed_edge_probs = None
 
         link_outputs: list[dict[str, torch.Tensor] | None] = []
-        for b in range(bsz):
-            nl, nr = batch.n_left[b], batch.n_right[b]
-            if nr <= 0 or nl <= 0:
-                link_outputs.append(None)
-                continue
+        if want_link:
+            assert link_scale_eff is not None and link_bias_eff is not None
+            raw_link: torch.Tensor | None = (
+                self.head_link(z).squeeze(-1).float()
+                + link_scale_eff * cos_mat
+                + link_bias_eff
+                + (self.hint_subspace_link_scale * direct_sub_score).float()
+            )
+            u_left_all: torch.Tensor | None = self.head_unmatched_left(h_items).squeeze(-1).float()
+            u_right_all: torch.Tensor | None = self.head_unmatched_right(h_items).squeeze(-1).float()
 
-            card = batch.link_cardinalities[b]
-            scores_lr = raw_link[b, :nl, nl : nl + nr]
-            ul = u_left_all[b, :nl]
-            ur = u_right_all[b, nl : nl + nr]
+            for b in range(bsz):
+                nl, nr = batch.n_left[b], batch.n_right[b]
+                if nr <= 0 or nl <= 0:
+                    link_outputs.append(None)
+                    continue
 
-            if card == "1:1":
-                logw = scores_lr - ul[:, None] - ur[None, :]
-                log_p_ij, log_p_i0, log_p_0j, max_res = choo_siow_log_matching(
-                    logw, n_iters=self.cfg.choo_siow_iters
-                )
-                link_outputs.append(
-                    {
-                        "cardinality": card,
-                        "raw_scores": scores_lr,
-                        "raw_net_logits": logw,
-                        "nm_net_logits": self.calibrate_link_nm_logits(logw, detach_bias=True),
-                        "log_p_ij": log_p_ij,
-                        "log_p_unmatched_left": log_p_i0,
-                        "log_p_unmatched_right": log_p_0j,
-                        "p_ij": log_p_ij.exp(),
-                        "p_unmatched_left": log_p_i0.exp(),
-                        "p_unmatched_right": log_p_0j.exp(),
-                        "max_row_residual": max_res,
-                    }
-                )
-            elif card == "n:1":
-                logits_with_null = torch.cat([scores_lr, ul[:, None]], dim=1)
-                log_probs = F.log_softmax(logits_with_null, dim=1)
-                link_outputs.append(
-                    {
-                        "cardinality": card,
-                        "raw_scores": scores_lr,
-                        "raw_net_logits": scores_lr - ul[:, None],
-                        "nm_net_logits": self.calibrate_link_nm_logits(scores_lr - ul[:, None] - ur[None, :], detach_bias=True),
-                        "log_p_ij": log_probs[:, :nr],
-                        "log_p_unmatched_left": log_probs[:, nr],
-                        "p_ij": log_probs[:, :nr].exp(),
-                        "p_unmatched_left": log_probs[:, nr].exp(),
-                    }
-                )
-            elif card == "n:m":
-                raw_net = scores_lr - ul[:, None] - ur[None, :]
-                net = self.calibrate_link_nm_logits(raw_net)
-                log_p_ij = F.logsigmoid(net)
-                p_ij = torch.sigmoid(net)
-                p_unm_l = (1.0 - p_ij).clamp(min=1e-7).prod(dim=1)
-                p_unm_r = (1.0 - p_ij).clamp(min=1e-7).prod(dim=0)
-                link_outputs.append(
-                    {
-                        "cardinality": card,
-                        "raw_scores": scores_lr,
-                        "raw_net_logits": raw_net,
-                        "net_logits": net,
-                        "log_p_ij": log_p_ij,
-                        "p_ij": p_ij,
-                        "p_unmatched_left": p_unm_l,
-                        "p_unmatched_right": p_unm_r,
-                    }
-                )
-            else:
-                raise ValueError(f"Unknown link cardinality: {card!r}")
+                card = batch.link_cardinalities[b]
+                scores_lr = raw_link[b, :nl, nl : nl + nr]
+                ul = u_left_all[b, :nl]
+                ur = u_right_all[b, nl : nl + nr]
+
+                if card == "1:1":
+                    logw = scores_lr - ul[:, None] - ur[None, :]
+                    log_p_ij, log_p_i0, log_p_0j, max_res = choo_siow_log_matching(
+                        logw, n_iters=self.cfg.choo_siow_iters
+                    )
+                    link_outputs.append(
+                        {
+                            "cardinality": card,
+                            "raw_scores": scores_lr,
+                            "raw_net_logits": logw,
+                            "nm_net_logits": self.calibrate_link_nm_logits(logw, detach_bias=True),
+                            "log_p_ij": log_p_ij,
+                            "log_p_unmatched_left": log_p_i0,
+                            "log_p_unmatched_right": log_p_0j,
+                            "p_ij": log_p_ij.exp(),
+                            "p_unmatched_left": log_p_i0.exp(),
+                            "p_unmatched_right": log_p_0j.exp(),
+                            "max_row_residual": max_res,
+                        }
+                    )
+                elif card == "n:1":
+                    logits_with_null = torch.cat([scores_lr, ul[:, None]], dim=1)
+                    log_probs = F.log_softmax(logits_with_null, dim=1)
+                    link_outputs.append(
+                        {
+                            "cardinality": card,
+                            "raw_scores": scores_lr,
+                            "raw_net_logits": scores_lr - ul[:, None],
+                            "nm_net_logits": self.calibrate_link_nm_logits(
+                                scores_lr - ul[:, None] - ur[None, :], detach_bias=True
+                            ),
+                            "log_p_ij": log_probs[:, :nr],
+                            "log_p_unmatched_left": log_probs[:, nr],
+                            "p_ij": log_probs[:, :nr].exp(),
+                            "p_unmatched_left": log_probs[:, nr].exp(),
+                        }
+                    )
+                elif card == "n:m":
+                    raw_net = scores_lr - ul[:, None] - ur[None, :]
+                    net = self.calibrate_link_nm_logits(raw_net)
+                    log_p_ij = F.logsigmoid(net)
+                    p_ij = torch.sigmoid(net)
+                    p_unm_l = (1.0 - p_ij).clamp(min=1e-7).prod(dim=1)
+                    p_unm_r = (1.0 - p_ij).clamp(min=1e-7).prod(dim=0)
+                    link_outputs.append(
+                        {
+                            "cardinality": card,
+                            "raw_scores": scores_lr,
+                            "raw_net_logits": raw_net,
+                            "net_logits": net,
+                            "log_p_ij": log_p_ij,
+                            "p_ij": p_ij,
+                            "p_unmatched_left": p_unm_l,
+                            "p_unmatched_right": p_unm_r,
+                        }
+                    )
+                else:
+                    raise ValueError(f"Unknown link cardinality: {card!r}")
+        else:
+            raw_link = u_left_all = u_right_all = None
+            link_outputs = [None] * bsz
 
         return {
             "item_embeddings": h_norm,
             "cosine_matrix": cos_mat,
             "pair_repr": z,
             "same_logits": same_logits,
-            "same_probs": torch.sigmoid(same_logits),
+            "same_probs": same_probs,
             "order_logits": order_logits,
-            "order_probs": torch.sigmoid(order_logits),
+            "order_probs": order_probs,
             "order_pot_diff": order_pot_diff,
             "order_comparable_logits": order_comparable_logits,
-            "order_comparable_probs": torch.sigmoid(order_comparable_logits),
+            "order_comparable_probs": order_comparable_probs,
             "order_scores": order_scores,
             "order_curl_ratio": curl_ratio,
             "edge_logits": edge_logits,
-            "edge_probs": torch.sigmoid(edge_logits),
+            "edge_probs": edge_probs,
             "edge_presence_logits": edge_pres_logits,
             "edge_sign_logits": edge_sign_logits,
             "stance_cos": stance_cos,
