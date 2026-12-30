@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Literal, Sequence
+import warnings
 
 import torch
 
@@ -99,6 +101,57 @@ def _encode_no_special(tokenizer, text: str) -> list[int]:
     return list(tokenizer.encode(text, add_special_tokens=False))
 
 
+_WARNED_TRUNCATED_HEADERS: set[tuple[int, str]] = set()
+
+_SPOOF_FAST_MARKERS: tuple[str, ...] = (
+    "<|endoftext|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "Instruct",
+    "Query",
+    "Criterion",
+)
+_SPECIAL_TAG_RE = re.compile(r"<\|(?:endoftext|im_start|im_end)\|>")
+_INSTRUCT_HDR_RE = re.compile(r"\bInstruct(\s*):")
+_LINE_QUERY_HDR_RE = re.compile(r"(^|\n)(\s*)Query(\s*):")
+_INLINE_QUERY_HDR_RE = re.compile(r"\bQuery(\s*):")
+_ALT_MODE_HDR_RE = re.compile(
+    r"\bMode(\s*):(\s*(?:same|link|order|edge|signed_edge)\s*\n\s*)Criterion(\s*):"
+)
+
+
+def sanitize_item_delimiters(text: str) -> str:
+    """Neutralize spoofed internal Weave header/item boundary markers inside untrusted item text.
+
+    Leaves clean inputs untouched (exact fast-path identity) and only escapes patterns that match
+    Weave's internal `<|endoftext|>`/`<|im_*|>` item boundary tags or `Instruct:`/`Query:`/`Mode:...Criterion:`
+    shared-header boundary prefixes.
+    """
+    if not text or not any(m in text for m in _SPOOF_FAST_MARKERS):
+        return text
+    out = _SPECIAL_TAG_RE.sub(" ", text)
+    had_instruct_or_tag = (out != text) or bool(_INSTRUCT_HDR_RE.search(out))
+    out = _INSTRUCT_HDR_RE.sub(r"Instruct\1-", out)
+    out = _LINE_QUERY_HDR_RE.sub(r"\1\2Query\3-", out)
+    if had_instruct_or_tag:
+        out = _INLINE_QUERY_HDR_RE.sub(r"Query\1-", out)
+    out = _ALT_MODE_HDR_RE.sub(r"Mode\1-\2Criterion\3-", out)
+    return out
+
+
+def _warn_header_truncation(max_header_tokens: int, observed_tokens: int, hdr_key: str) -> None:
+    key = (int(max_header_tokens), hdr_key)
+    if key in _WARNED_TRUNCATED_HEADERS:
+        return
+    _WARNED_TRUNCATED_HEADERS.add(key)
+    warnings.warn(
+        f"Criterion header length ({observed_tokens} tokens) exceeded max_header_tokens={max_header_tokens} "
+        f"and was truncated. Pass a larger max_header_tokens to preserve complex rubrics.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+
+
 def pack_relational_blocks(
     tokenizer,
     blocks: Sequence[dict],
@@ -106,6 +159,7 @@ def pack_relational_blocks(
     max_item_tokens: int = 256,
     pool_token_id: int | None = None,
     use_qwen_instruct_format: bool = True,
+    sanitize_delimiters: bool = True,
 ) -> PackedRelationalBatch:
     if pool_token_id is None:
         pool_token_id = detect_pool_token_id(tokenizer)
@@ -130,6 +184,7 @@ def pack_relational_blocks(
 
     n_trunc_hdr = 0
     n_trunc_item = 0
+    trunc_hdr_events: list[tuple[int, str]] = []
 
     for blk in blocks:
         mode = blk["mode"]
@@ -142,6 +197,7 @@ def pack_relational_blocks(
         if not hdr_toks:
             hdr_toks = [pool_token_id]
         if len(hdr_toks) > max_header_tokens:
+            trunc_hdr_events.append((len(hdr_toks), hdr_text))
             hdr_toks = hdr_toks[:max_header_tokens]
             n_trunc_hdr += 1
 
@@ -172,7 +228,10 @@ def pack_relational_blocks(
             card_list.append("1:1")
 
         for seg_idx, (text, side) in enumerate(tagged_items, start=1):
-            toks = _encode_no_special(tokenizer, text)
+            clean_text = sanitize_item_delimiters(text) if sanitize_delimiters else text
+            toks = _encode_no_special(tokenizer, clean_text)
+            if sanitize_delimiters and pool_token_id in toks:
+                toks = [t for t in toks if t != pool_token_id]
             if len(toks) > max_item_tokens - 1:
                 toks = toks[: max_item_tokens - 1]
                 n_trunc_item += 1
@@ -249,6 +308,9 @@ def pack_relational_blocks(
         item_side_list.append(cur_item_sides)
         mode_id_list.append(MODE_TO_ID[mode])
         raw_hints_list.append(hints_norm)
+
+    for obs_len, h_key in trunc_hdr_events:
+        _warn_header_truncation(max_header_tokens, obs_len, h_key)
 
     bsz = len(blocks)
     max_t = max(len(s) for s in seq_ids_list)

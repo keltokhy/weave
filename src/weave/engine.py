@@ -211,6 +211,236 @@ def _extract_hint_anchors(hints: list[tuple[int, int, int]], cap: int = 8) -> li
     return anchors
 
 
+def _select_order_bridge_anchors(
+    n: int,
+    existing_anchors: Sequence[int] | None,
+    block_size: int,
+    item_lens: Sequence[int],
+    tok_budget: int,
+) -> list[int]:
+    """Select deterministic shared bridge anchors across tiles so multi-room `order()` is never gauge-disconnected."""
+    max_anch = min(8, max(1, int(block_size) // 4))
+    max_tok = int(0.4 * tok_budget)
+    chosen: list[int] = []
+    seen: set[int] = set()
+    used_tok = 0
+    for a in existing_anchors or ():
+        ia = int(a)
+        if 0 <= ia < n and ia not in seen and len(chosen) < max_anch and used_tok + item_lens[ia] <= max_tok:
+            seen.add(ia)
+            chosen.append(ia)
+            used_tok += item_lens[ia]
+    if len(chosen) < max_anch and n > 0:
+        cand_positions = np.linspace(0, n - 1, num=min(n, max_anch), dtype=int).tolist()
+        for ia in cand_positions:
+            if len(chosen) >= max_anch:
+                break
+            if 0 <= ia < n and ia not in seen and used_tok + item_lens[ia] <= max_tok:
+                seen.add(ia)
+                chosen.append(ia)
+                used_tok += item_lens[ia]
+    return chosen
+
+
+def _probs_to_logits(probs: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """Convert probabilities in `[0, 1]` to finite log-odds `log(p / (1 - p))`."""
+    p = np.clip(np.asarray(probs, dtype=np.float64), eps, 1.0 - eps)
+    return np.log(p / (1.0 - p))
+
+
+def _aggregate_same_rooms(
+    n: int,
+    room_probs: Sequence[tuple[Sequence[int], np.ndarray]],
+) -> tuple[dict[tuple[int, int], float], dict[tuple[int, int], int]]:
+    """Aggregate symmetric `same` tile probabilities strictly over observed rooms (`obs_count > 0`).
+
+    Unobserved cross-room pairs are never initialized to `0.0` or averaged into observed pairs,
+    preventing cross-room probability dilution and preserving transitive cluster merges.
+    """
+    prob_sum: dict[tuple[int, int], float] = defaultdict(float)
+    obs_count: dict[tuple[int, int], int] = defaultdict(int)
+    for room, p_blk in room_probs:
+        arr = np.asarray(p_blk, dtype=np.float64)
+        m = len(room)
+        for li in range(m):
+            gi = int(room[li])
+            if gi < 0 or gi >= n:
+                continue
+            for lj in range(li + 1, m):
+                gj = int(room[lj])
+                if gj < 0 or gj >= n or gi == gj:
+                    continue
+                val = 0.5 * (float(arr[li, lj]) + float(arr[lj, li]))
+                if not math.isfinite(val):
+                    continue
+                key = (gi, gj) if gi < gj else (gj, gi)
+                prob_sum[key] += val
+                obs_count[key] += 1
+    pair_scores = {k: prob_sum[k] / c for k, c in obs_count.items() if c > 0}
+    return pair_scores, dict(obs_count)
+
+
+def _aggregate_edge_rooms(
+    n: int,
+    room_outputs: Sequence[tuple[Sequence[int], np.ndarray]],
+    *,
+    input_is_probs: bool = False,
+) -> tuple[dict[tuple[int, int], float], dict[tuple[int, int], int]]:
+    """Aggregate directed `edge` tiles in log-odds (logit) space strictly over observed rooms."""
+    logit_sum: dict[tuple[int, int], float] = defaultdict(float)
+    obs_count: dict[tuple[int, int], int] = defaultdict(int)
+    for room, mat in room_outputs:
+        el = _probs_to_logits(mat) if input_is_probs else np.asarray(mat, dtype=np.float64)
+        m = len(room)
+        for li in range(m):
+            gi = int(room[li])
+            if gi < 0 or gi >= n:
+                continue
+            for lj in range(m):
+                if li == lj:
+                    continue
+                gj = int(room[lj])
+                if gj < 0 or gj >= n or gi == gj:
+                    continue
+                val = float(el[li, lj])
+                if not math.isfinite(val):
+                    continue
+                logit_sum[(gi, gj)] += val
+                obs_count[(gi, gj)] += 1
+    logit_means = {k: logit_sum[k] / c for k, c in obs_count.items() if c > 0}
+    return logit_means, dict(obs_count)
+
+
+def _aggregate_stance_rooms(
+    n: int,
+    room_outputs: Sequence[tuple[Sequence[int], np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Aggregate `stance` presence and sign matrices in log-odds (logit) space across observed rooms."""
+    obs_count = np.zeros((n, n), dtype=np.int32)
+    pl_sum = np.zeros((n, n), dtype=np.float64)
+    sl_sum = np.zeros((n, n), dtype=np.float64)
+    for room, pl_blk, sl_blk in room_outputs:
+        pl_arr = np.asarray(pl_blk, dtype=np.float64)
+        sl_arr = np.asarray(sl_blk, dtype=np.float64)
+        m = len(room)
+        for li in range(m):
+            gi = int(room[li])
+            if gi < 0 or gi >= n:
+                continue
+            for lj in range(m):
+                if li == lj:
+                    continue
+                gj = int(room[lj])
+                if gj < 0 or gj >= n or gi == gj:
+                    continue
+                pv = float(pl_arr[li, lj])
+                sv = float(sl_arr[li, lj])
+                if not (math.isfinite(pv) and math.isfinite(sv)):
+                    continue
+                pl_sum[gi, gj] += pv
+                sl_sum[gi, gj] += sv
+                obs_count[gi, gj] += 1
+    obs = obs_count > 0
+    pl_mat = np.zeros((n, n), dtype=np.float32)
+    sl_mat = np.zeros((n, n), dtype=np.float32)
+    pl_mat[obs] = (pl_sum[obs] / obs_count[obs]).astype(np.float32)
+    sl_mat[obs] = (sl_sum[obs] / obs_count[obs]).astype(np.float32)
+    return pl_mat, sl_mat, obs
+
+
+def _align_tiled_order_potentials(
+    n: int,
+    room_potentials: Sequence[tuple[Sequence[int], Sequence[float] | np.ndarray]],
+    room_weights: Sequence[Sequence[float] | np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Align per-tile `order` potentials across shared anchor/overlap items via weighted least squares.
+
+    Solves `min_{theta, delta} sum_{r, u in V_r} w_{r,u} ((s^{(r)}_u - delta_r) - theta_u)^2`
+    so arbitrary per-tile additive gauge shifts `delta_r` never distort global item scores or ranking.
+    Returns `(aligned_scores, tile_offsets)` with `tile_offsets[0] == 0.0` and zero-mean `aligned_scores`.
+    """
+    r_count = len(room_potentials)
+    if n <= 0:
+        return np.zeros((0,), dtype=np.float32), np.zeros((r_count,), dtype=np.float32)
+    if n == 1 or r_count == 0:
+        return np.zeros((n,), dtype=np.float32), np.zeros((r_count,), dtype=np.float32)
+
+    tile_items: list[list[int]] = []
+    tile_s: list[dict[int, float]] = []
+    tile_w: list[dict[int, float]] = []
+    total_w = np.zeros((n,), dtype=np.float64)
+    weighted_s_sum = np.zeros((n,), dtype=np.float64)
+    item_tiles: list[list[int]] = [[] for _ in range(n)]
+
+    for r_idx, (room, s_raw) in enumerate(room_potentials):
+        s_arr = np.asarray(s_raw, dtype=np.float64)
+        w_arr = (
+            np.asarray(room_weights[r_idx], dtype=np.float64)
+            if room_weights is not None and r_idx < len(room_weights)
+            else np.ones((len(room),), dtype=np.float64)
+        )
+        s_map: dict[int, float] = {}
+        w_map: dict[int, float] = {}
+        for pos, g_raw in enumerate(room):
+            gi = int(g_raw)
+            if gi < 0 or gi >= n:
+                continue
+            sv = float(s_arr[pos])
+            wv = max(1e-6, float(w_arr[pos])) if math.isfinite(float(w_arr[pos])) else 1.0
+            if not math.isfinite(sv):
+                continue
+            if gi in w_map:
+                prev_w = w_map[gi]
+                new_w = prev_w + wv
+                s_map[gi] = (s_map[gi] * prev_w + sv * wv) / new_w
+                w_map[gi] = new_w
+            else:
+                s_map[gi] = sv
+                w_map[gi] = wv
+        u_list = list(s_map.keys())
+        tile_items.append(u_list)
+        tile_s.append(s_map)
+        tile_w.append(w_map)
+        for u in u_list:
+            wu = w_map[u]
+            total_w[u] += wu
+            weighted_s_sum[u] += wu * s_map[u]
+            item_tiles[u].append(r_idx)
+
+    m_lap = np.zeros((r_count, r_count), dtype=np.float64)
+    b_rhs = np.zeros((r_count,), dtype=np.float64)
+    for u in range(n):
+        wu_tot = total_w[u]
+        if wu_tot <= 0.0 or len(item_tiles[u]) <= 1:
+            continue
+        mean_su = weighted_s_sum[u] / wu_tot
+        t_list = item_tiles[u]
+        for r_a in t_list:
+            w_a = tile_w[r_a][u]
+            b_rhs[r_a] += w_a * (tile_s[r_a][u] - mean_su)
+            m_lap[r_a, r_a] += w_a * (1.0 - w_a / wu_tot)
+            for r_b in t_list:
+                if r_a != r_b:
+                    m_lap[r_a, r_b] -= (w_a * tile_w[r_b][u]) / wu_tot
+
+    if r_count == 1:
+        deltas = np.zeros((1,), dtype=np.float64)
+    else:
+        deltas = np.linalg.lstsq(m_lap, b_rhs, rcond=None)[0]
+        deltas = deltas - deltas[0]
+
+    theta = np.zeros((n,), dtype=np.float64)
+    obs_items = total_w > 0.0
+    for r_idx, u_list in enumerate(tile_items):
+        dr = float(deltas[r_idx])
+        for u in u_list:
+            theta[u] += tile_w[r_idx][u] * (tile_s[r_idx][u] - dr)
+    theta[obs_items] /= total_w[obs_items]
+    if np.any(obs_items):
+        theta[obs_items] -= theta[obs_items].mean()
+    return theta.astype(np.float32), deltas.astype(np.float32)
+
+
 def _build_token_aware_shards(
     indices: list[int],
     item_lens: list[int],
@@ -245,6 +475,7 @@ def _build_rooms(
     n_passes: int = 3,
     seed: int = 2026,
     neighbor_fn: Callable[[int], list[list[int]]] | None = None,
+    ensure_anchor_bridge: bool = False,
 ) -> tuple[list[list[int]], str]:
     eff = _validate_strategy(strategy)
     if n <= 1:
@@ -256,7 +487,11 @@ def _build_rooms(
     if eff == "auto":
         eff = "exact" if n <= 600 else ("blocking" if neighbor_fn is not None else "interlaced")
 
-    anch = [a for a in (anchors or []) if 0 <= a < n]
+    raw_anchors = list(anchors or [])
+    if ensure_anchor_bridge and eff in ("interlaced", "blocking"):
+        raw_anchors = _select_order_bridge_anchors(n, raw_anchors, block_size, item_lens, tok_budget)
+
+    anch = [a for a in raw_anchors if 0 <= a < n]
     anch_tok = sum(item_lens[a] for a in anch)
     if anch_tok > 0.4 * tok_budget or len(anch) > max(1, block_size // 4):
         anch = []
@@ -294,8 +529,15 @@ def _build_rooms(
 
     if eff == "blocking":
         if neighbor_fn is None:
-            shards = _build_token_aware_shards(list(range(n)), item_lens, avail_items, avail_tok)
-            return shards, "blocking"
+            non_anch = [i for i in range(n) if i not in set(anch)]
+            shards = _build_token_aware_shards(non_anch, item_lens, avail_items, avail_tok)
+            rooms = []
+            for sh in shards:
+                rm = list(dict.fromkeys(anch + sh))
+                if len(rm) == 1 and n > 1:
+                    rm.append(0 if rm[0] != 0 else 1)
+                rooms.append(rm)
+            return rooms, "blocking"
         rooms = neighbor_fn(tok_budget)
         if anch:
             pinned: list[list[int]] = []
@@ -406,7 +648,9 @@ def _cluster_from_pairs(
                     for v in members[b]:
                         key = (u, v) if u < v else (v, u)
                         if key in scores:
-                            cross_vals.append(float(scores[key]))
+                            sv = float(scores[key])
+                            if math.isfinite(sv):
+                                cross_vals.append(sv)
                 if cross_vals and (sum(cross_vals) / len(cross_vals)) < float(threshold):
                     continue
             parent[a] = b
@@ -652,14 +896,26 @@ class Weave:
         tokenizer: Any,
         device: torch.device | str | None = None,
         max_item_tokens: int = 2048,
+        max_header_tokens: int = 512,
+        immutable_header: bool | None = None,
     ) -> None:
         self.device = torch.device(device) if device is not None else _default_device()
+        if immutable_header is not None:
+            model.set_immutable_header(bool(immutable_header))
         self.model = model.to(self.device).eval()
         self.tokenizer = tokenizer
         self.pool_token_id = detect_pool_token_id(tokenizer)
         self.max_item_tokens = int(max_item_tokens)
+        self.max_header_tokens = int(max_header_tokens)
         self.signed_calibration: dict[str, dict[str, float]] | None = None
         self.verb_calibration: dict[str, dict[str, float]] | None = None
+
+    @property
+    def immutable_header(self) -> bool:
+        return bool(self.model.cfg.immutable_header)
+
+    def set_immutable_header(self, enabled: bool) -> None:
+        self.model.set_immutable_header(bool(enabled))
 
     def _calibrate_binary_logit(self, logit: float, verb_key: str, *, calibrated: bool = True) -> float:
         if not calibrated or not self.verb_calibration:
@@ -680,6 +936,8 @@ class Weave:
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.bfloat16,
         max_item_tokens: int = 2048,
+        max_header_tokens: int = 512,
+        immutable_header: bool | None = None,
         local_files_only: bool = False,
         attention_backend: str = "auto",
     ) -> "Weave":
@@ -849,7 +1107,14 @@ class Weave:
         else:
             raise ValueError(f"Unknown attention_backend {backend!r}; expected 'auto', 'flex', 'fast_dense', or 'reference'.")
 
-        eng = cls(model=model, tokenizer=tokenizer, device=dev, max_item_tokens=max_item_tokens)
+        eng = cls(
+            model=model,
+            tokenizer=tokenizer,
+            device=dev,
+            max_item_tokens=max_item_tokens,
+            max_header_tokens=max_header_tokens,
+            immutable_header=immutable_header,
+        )
         eng.signed_calibration = cal_data
         vcal_path = ckpt / "verb_calibration.json"
         if vcal_path.exists():
@@ -863,7 +1128,7 @@ class Weave:
 
     def _item_token_lengths(self, items: list[str], mode: str, criterion: str) -> tuple[int, list[int], int]:
         prefix = format_shared_prefix(mode, criterion)
-        h_len = min(512, max(1, len(self.tokenizer.encode(prefix, add_special_tokens=False))))
+        h_len = min(self.max_header_tokens, max(1, len(self.tokenizer.encode(prefix, add_special_tokens=False))))
         lens: list[int] = []
         trunc = 0
         cap = max(2, self.max_item_tokens - 1)
@@ -887,6 +1152,7 @@ class Weave:
         strategy: str = "auto",
         block_size: int = 200,
         max_item_tokens: int = 2048,
+        max_header_tokens: int = 512,
         max_native_tokens: int | None = None,
         n_passes: int = 3,
     ) -> Plan:
@@ -895,7 +1161,7 @@ class Weave:
         eff_max_tokens = _default_max_native_tokens() if max_native_tokens is None else int(max_native_tokens)
         task_mode = "signed_edge" if verb == "stance" else verb
         prefix = format_shared_prefix(task_mode, criterion or "Compare items")
-        h_len = min(512, max(1, len(tokenizer.encode(prefix, add_special_tokens=False))))
+        h_len = min(max_header_tokens, max(1, len(tokenizer.encode(prefix, add_special_tokens=False))))
         cap = max(2, max_item_tokens - 1)
 
         def _lens(xs: list[str]) -> tuple[list[int], int]:
@@ -954,6 +1220,7 @@ class Weave:
             max_native_tokens=eff_max_tokens,
             n_passes=n_passes,
             neighbor_fn=None,
+            ensure_anchor_bridge=(verb == "order"),
         )
         seen_pairs: set[tuple[int, int]] = set()
         for rm in rooms:
@@ -1004,6 +1271,7 @@ class Weave:
             strategy=strategy,
             block_size=block_size,
             max_item_tokens=self.max_item_tokens,
+            max_header_tokens=self.max_header_tokens,
             max_native_tokens=eff_max_tokens,
         )
 
@@ -1404,6 +1672,7 @@ class Weave:
                 if allow_blocking
                 else None
             ),
+            ensure_anchor_bridge=(task_mode == "order"),
         )
         return items, ids, rows, id_col, hints, crit, rooms, eff_strategy, steps, lat, rec
 
@@ -1436,8 +1705,7 @@ class Weave:
             block_size=block_size, max_native_tokens=max_native_tokens, n_passes=n_passes,
         )
 
-        acc_sum: dict[tuple[int, int], float] = defaultdict(float)
-        acc_cnt: dict[tuple[int, int], int] = defaultdict(int)
+        room_probs: list[tuple[list[int], np.ndarray]] = []
         n_trunc = 0
         for r_idx, room in enumerate(rooms):
             lmap = {g: l for l, g in enumerate(room)}
@@ -1455,18 +1723,16 @@ class Weave:
                 vc = self.verb_calibration["same"]
                 t_v, b_v = float(vc.get("temp", 1.0)), float(vc.get("bias", 0.0))
                 p_blk = 1.0 / (1.0 + np.exp(-np.clip(l_blk / t_v + b_v, -25.0, 25.0)))
-            else:
+            elif "same_probs" in out:
                 p_blk = out["same_probs"][0, :m, :m].float().cpu().numpy()
-            for li in range(m):
-                for lj in range(li + 1, m):
-                    gi, gj = room[li], room[lj]
-                    key = (gi, gj) if gi < gj else (gj, gi)
-                    acc_sum[key] += float(0.5 * (p_blk[li, lj] + p_blk[lj, li]))
-                    acc_cnt[key] += 1
+            else:
+                l_blk = out["same_logits"][0, :m, :m].float().cpu().numpy()
+                p_blk = 1.0 / (1.0 + np.exp(-np.clip(l_blk, -25.0, 25.0)))
+            room_probs.append((room, p_blk))
             if progress:
                 progress(r_idx + 1, len(rooms))
 
-        pair_scores = {k: acc_sum[k] / acc_cnt[k] for k in acc_sum}
+        pair_scores, _ = _aggregate_same_rooms(len(items), room_probs)
         snap = list(rows) if rows is not None else list(items)
 
         def _refine(new_hints: list[tuple[int, int, int]]) -> Relation:
@@ -2003,6 +2269,7 @@ class Weave:
         mode: str,
         strategy: str,
         refine_fn: Callable[[list[tuple[int, int, int]]], Relation] | None,
+        aligned_scores: np.ndarray | None = None,
     ) -> Relation:
         n = len(items)
         obs = np.zeros((n, n), dtype=bool)
@@ -2023,6 +2290,8 @@ class Weave:
             prob_mat[j, i] = 1.0 - p
 
         scores, curl_ratio, raw_triples = _compute_hodge(n, logits_mat, np.nan_to_num(comp_mat, nan=0.0), obs)
+        if aligned_scores is not None and len(aligned_scores) == n:
+            scores = aligned_scores.astype(np.float32, copy=False)
         order_idx = np.argsort(-scores).tolist()
         ranking = [
             {"rank": r + 1, "id": ids[idx], "score": float(scores[idx]), "text": items[idx]}
@@ -2088,9 +2357,14 @@ class Weave:
             auto_blocking=False,
         )
 
+        vc_ord = self.verb_calibration.get("order") if (self.verb_calibration) else None
+        t_ord = max(0.05, float(vc_ord.get("temp", 1.0))) if vc_ord else 1.0
+
         l_sum: dict[tuple[int, int], float] = defaultdict(float)
         c_sum: dict[tuple[int, int], float] = defaultdict(float)
         cnt: dict[tuple[int, int], int] = defaultdict(int)
+        room_potentials: list[tuple[list[int], np.ndarray]] = []
+        room_weights: list[np.ndarray] = []
         n_trunc = 0
         for r_idx, room in enumerate(rooms):
             lmap = {g: l for l, g in enumerate(room)}
@@ -2103,8 +2377,20 @@ class Weave:
             )
             n_trunc += tr
             m = len(room)
-            l_blk = out["order_logits"][0, :m, :m].float().cpu().numpy()
-            c_blk = out["order_comparable_probs"][0, :m, :m].float().cpu().numpy()
+            c_blk = (
+                out["order_comparable_probs"][0, :m, :m].float().cpu().numpy()
+                if "order_comparable_probs" in out
+                else np.ones((m, m), dtype=np.float32)
+            )
+            has_explicit_logits = "order_logits" in out
+            if has_explicit_logits:
+                l_blk = out["order_logits"][0, :m, :m].float().cpu().numpy()
+            elif "order_scores" in out:
+                s_in = out["order_scores"][0, :m].float().cpu().numpy()
+                l_blk = (s_in[:, None] - s_in[None, :]).astype(np.float32)
+            else:
+                l_blk = _probs_to_logits(out["order_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
+
             if str(mode).lower().strip() == "auto" and m >= 3 and getattr(self.model, "loop_bridge", None) is not None:
                 l_skew = 0.5 * (l_blk - l_blk.T)
                 c_sym = 0.5 * (c_blk + c_blk.T)
@@ -2119,6 +2405,24 @@ class Weave:
                     )
                     l_blk = out_d["order_logits"][0, :m, :m].float().cpu().numpy()
                     c_blk = out_d["order_comparable_probs"][0, :m, :m].float().cpu().numpy()
+
+            if len(rooms) > 1:
+                l_skew_cal = 0.5 * (l_blk - l_blk.T) / t_ord
+                c_sym_r = 0.5 * (c_blk + c_blk.T)
+                if (not has_explicit_logits) and ("order_scores" in out):
+                    s_room = out["order_scores"][0, :m].float().cpu().numpy().astype(np.float64) / t_ord
+                else:
+                    s_hodge, _, _ = _compute_hodge(m, l_skew_cal, c_sym_r, ~np.eye(m, dtype=bool))
+                    s_room = s_hodge.astype(np.float64)
+                if m > 1:
+                    c_off = np.maximum(0.05, c_sym_r.astype(np.float64))
+                    np.fill_diagonal(c_off, 0.0)
+                    w_room = c_off.sum(axis=1) / float(m - 1)
+                else:
+                    w_room = np.ones((m,), dtype=np.float64)
+                room_potentials.append((room, s_room))
+                room_weights.append(w_room)
+
             for li in range(m):
                 for lj in range(li + 1, m):
                     gi, gj = room[li], room[lj]
@@ -2135,10 +2439,11 @@ class Weave:
             if progress:
                 progress(r_idx + 1, len(rooms))
 
-        vc_ord = self.verb_calibration.get("order") if (self.verb_calibration) else None
-        t_ord = max(0.05, float(vc_ord.get("temp", 1.0))) if vc_ord else 1.0
         logit_means = {k: (l_sum[k] / cnt[k]) / t_ord for k in cnt}
         comp_means = {k: c_sum[k] / cnt[k] for k in cnt}
+        aligned_scores: np.ndarray | None = None
+        if len(rooms) > 1 and len(items) > 1:
+            aligned_scores, _ = _align_tiled_order_potentials(len(items), room_potentials, room_weights)
         snap = list(rows) if rows is not None else list(items)
 
         def _refine(new_hints: list[tuple[int, int, int]]) -> Relation:
@@ -2171,6 +2476,7 @@ class Weave:
             mode=mode,
             strategy=eff_strategy,
             refine_fn=_refine,
+            aligned_scores=aligned_scores,
         )
 
     def _decode_edge(
@@ -2313,8 +2619,7 @@ class Weave:
             block_size=block_size, max_native_tokens=max_native_tokens, n_passes=n_passes,
         )
 
-        l_sum: dict[tuple[int, int], float] = defaultdict(float)
-        cnt: dict[tuple[int, int], int] = defaultdict(int)
+        room_edge_logits: list[tuple[list[int], np.ndarray]] = []
         n_trunc = 0
         for r_idx, room in enumerate(rooms):
             lmap = {g: l for l, g in enumerate(room)}
@@ -2327,7 +2632,10 @@ class Weave:
             )
             n_trunc += tr
             m = len(room)
-            el = out["edge_logits"][0, :m, :m].float().cpu().numpy()
+            if "edge_logits" in out:
+                el = out["edge_logits"][0, :m, :m].float().cpu().numpy()
+            else:
+                el = _probs_to_logits(out["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
             if str(mode).lower().strip() == "auto" and 3 <= m <= 200 and getattr(self.model, "loop_bridge", None) is not None:
                 if _room_edge_open_wedge_gap(el) > 0.08:
                     out_d, _ = self._run_packed(
@@ -2336,7 +2644,11 @@ class Weave:
                         enable_latent_loop=False,
                         enable_matrix_recycle=True,
                     )
-                    el = out_d["edge_logits"][0, :m, :m].float().cpu().numpy()
+                    el = (
+                        out_d["edge_logits"][0, :m, :m].float().cpu().numpy()
+                        if "edge_logits" in out_d
+                        else _probs_to_logits(out_d["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
+                    )
             if reverse_ensemble and m >= 2:
                 rev_hints = [(m - 1 - i, m - 1 - j, h) for i, j, h in l_hints]
                 out_r, tr_r = self._run_packed(
@@ -2346,18 +2658,20 @@ class Weave:
                     enable_matrix_recycle=rec,
                 )
                 n_trunc += tr_r
-                el = 0.5 * (el + out_r["edge_logits"][0, :m, :m].float().cpu().numpy()[::-1, ::-1])
-            for li in range(m):
-                for lj in range(m):
-                    if li != lj:
-                        l_sum[(room[li], room[lj])] += float(el[li, lj])
-                        cnt[(room[li], room[lj])] += 1
+                el_r = (
+                    out_r["edge_logits"][0, :m, :m].float().cpu().numpy()
+                    if "edge_logits" in out_r
+                    else _probs_to_logits(out_r["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
+                )
+                el = 0.5 * (el + el_r[::-1, ::-1])
+            room_edge_logits.append((room, el))
             if progress:
                 progress(r_idx + 1, len(rooms))
 
+        raw_logit_means, _ = _aggregate_edge_rooms(len(items), room_edge_logits, input_is_probs=False)
         logit_means = {
-            k: self._calibrate_binary_logit(l_sum[k] / cnt[k], "edge", calibrated=calibrated)
-            for k in cnt
+            k: self._calibrate_binary_logit(v, "edge", calibrated=calibrated)
+            for k, v in raw_logit_means.items()
         }
         snap = list(rows) if rows is not None else list(items)
 
@@ -2658,9 +2972,7 @@ class Weave:
             if progress:
                 progress(1, 1)
         else:
-            pl_sum: dict[tuple[int, int], float] = defaultdict(float)
-            sl_sum: dict[tuple[int, int], float] = defaultdict(float)
-            cnt: dict[tuple[int, int], int] = defaultdict(int)
+            room_stance_logits: list[tuple[list[int], np.ndarray, np.ndarray]] = []
             for r_idx, room in enumerate(rooms):
                 lmap = {g: l for l, g in enumerate(room)}
                 l_hints = [(lmap[i], lmap[j], h) for i, j, h in hints if i in lmap and j in lmap and i != j]
@@ -2672,8 +2984,15 @@ class Weave:
                 )
                 n_trunc += tr
                 m = len(room)
-                pl_blk = out["edge_presence_logits"][0, :m, :m].float().cpu().numpy()
-                sl_blk = out["edge_sign_logits"][0, :m, :m].float().cpu().numpy()
+                if "edge_presence_logits" in out and "edge_sign_logits" in out:
+                    pl_blk = out["edge_presence_logits"][0, :m, :m].float().cpu().numpy()
+                    sl_blk = out["edge_sign_logits"][0, :m, :m].float().cpu().numpy()
+                else:
+                    sp = out["signed_edge_probs"][0, :m, :m].float().cpu().numpy()
+                    p_pres_b = np.clip(sp[:, :, 0] + sp[:, :, 1], 1e-6, 1.0 - 1e-6)
+                    p_sign_b = np.clip(sp[:, :, 0] / np.maximum(sp[:, :, 0] + sp[:, :, 1], 1e-6), 1e-6, 1.0 - 1e-6)
+                    pl_blk = _probs_to_logits(p_pres_b).astype(np.float32)
+                    sl_blk = _probs_to_logits(p_sign_b).astype(np.float32)
                 if str(mode).lower().strip() == "auto" and 3 <= m <= 200 and getattr(self.model, "loop_bridge", None) is not None:
                     if _room_signed_triangle_frustration(pl_blk, sl_blk) > 0.05:
                         out_d, _ = self._run_packed(
@@ -2684,18 +3003,10 @@ class Weave:
                         )
                         pl_blk = out_d["edge_presence_logits"][0, :m, :m].float().cpu().numpy()
                         sl_blk = out_d["edge_sign_logits"][0, :m, :m].float().cpu().numpy()
-                for li in range(m):
-                    for lj in range(m):
-                        if li != lj:
-                            pl_sum[(room[li], room[lj])] += float(pl_blk[li, lj])
-                            sl_sum[(room[li], room[lj])] += float(sl_blk[li, lj])
-                            cnt[(room[li], room[lj])] += 1
+                room_stance_logits.append((room, pl_blk, sl_blk))
                 if progress:
                     progress(r_idx + 1, len(rooms))
-            for (gi, gj), c in cnt.items():
-                obs[gi, gj] = True
-                pl_mat[gi, gj] = pl_sum[(gi, gj)] / c
-                sl_mat[gi, gj] = sl_sum[(gi, gj)] / c
+            pl_mat, sl_mat, obs = _aggregate_stance_rooms(n, room_stance_logits)
 
         if focus_topics and n >= 4:
             topic_rel = self.same(
@@ -2709,7 +3020,7 @@ class Weave:
             )
             tmat = topic_rel.matrix
             if tmat is not None:
-                adj = (tmat >= float(topic_threshold)) & (~np.eye(n, dtype=bool))
+                adj = np.isfinite(tmat) & (tmat >= float(topic_threshold)) & (~np.eye(n, dtype=bool))
                 seen = [False] * n
                 for i0 in range(n):
                     if seen[i0]:
@@ -2749,6 +3060,8 @@ class Weave:
             sl_mat = np.where(both, 0.5 * (sl_mat + sl_mat.T), sl_mat)
 
         probs = self._apply_signed_calibration(pl_mat, sl_mat, n, calibrated=calibrated) if n > 0 else np.zeros((0, 0, 3), dtype=np.float32)
+        if n > 0:
+            probs[~obs] = np.nan
 
         if refine_uncertain:
             if not symmetric:
@@ -2884,6 +3197,7 @@ class Weave:
             mode=task_mode,
             criterion=criterion,
             items=items,
+            max_header_tokens=self.max_header_tokens,
             max_item_tokens=self.max_item_tokens,
             pool_token_id=self.pool_token_id,
             batch_size=min(16, len(items)),
@@ -2937,6 +3251,7 @@ class Weave:
                 mode=task_mode,
                 criterion=idx_obj.criterion,
                 items=new_texts,
+                max_header_tokens=self.max_header_tokens,
                 max_item_tokens=self.max_item_tokens,
                 pool_token_id=self.pool_token_id,
                 batch_size=min(16, len(new_texts)),

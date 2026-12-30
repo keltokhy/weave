@@ -23,8 +23,10 @@ from .packing import (
     HINT_YES,
     MODE_TO_ID,
     PackedRelationalBatch,
+    _warn_header_truncation,
     detect_pool_token_id,
     format_shared_prefix,
+    sanitize_item_delimiters,
 )
 
 try:
@@ -1896,8 +1898,17 @@ class IntrinsicPairBranch(nn.Module):
 
 class WeaveModel(nn.Module):
 
-    def __init__(self, backbone: nn.Module, cfg: WeaveConfig, patch_backbone: bool = True):
+    def __init__(
+        self,
+        backbone: nn.Module,
+        cfg: WeaveConfig,
+        patch_backbone: bool = True,
+        *,
+        immutable_header: bool | None = None,
+    ):
         super().__init__()
+        if immutable_header is not None:
+            cfg.immutable_header = bool(immutable_header)
         self.cfg = cfg
         if patch_backbone:
             self.backbone, self.weave_attn_params = patch_qwen3_for_weave(
@@ -2022,6 +2033,13 @@ class WeaveModel(nn.Module):
         self.head_unmatched_right = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1))
         _zero_init_linear(self.head_unmatched_left[1])
         _zero_init_linear(self.head_unmatched_right[1])
+
+    @property
+    def immutable_header(self) -> bool:
+        return bool(self.cfg.immutable_header)
+
+    def set_immutable_header(self, enabled: bool) -> None:
+        self.cfg.immutable_header = bool(enabled)
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -2358,6 +2376,7 @@ class WeaveModel(nn.Module):
         use_qwen_instruct_format: bool = True,
         offload_cpu: bool = True,
         symmetric_signed: bool | None = None,
+        sanitize_delimiters: bool = True,
     ) -> dict[str, Any]:
         if self.training:
             raise RuntimeError("precompute_lower_item_cache must be called with model.eval().")
@@ -2376,6 +2395,7 @@ class WeaveModel(nn.Module):
         hdr_ids = list(tokenizer.encode(prefix_str, add_special_tokens=False))
         n_trunc_hdr = 0
         if len(hdr_ids) > max_header_tokens:
+            _warn_header_truncation(max_header_tokens, len(hdr_ids), prefix_str)
             hdr_ids = hdr_ids[:max_header_tokens]
             n_trunc_hdr = 1
         if not hdr_ids:
@@ -2385,7 +2405,10 @@ class WeaveModel(nn.Module):
         item_tok_lists: list[list[int]] = []
         n_trunc_items = 0
         for txt in items:
-            toks = list(tokenizer.encode(txt, add_special_tokens=False))
+            clean_txt = sanitize_item_delimiters(txt) if sanitize_delimiters else txt
+            toks = list(tokenizer.encode(clean_txt, add_special_tokens=False))
+            if sanitize_delimiters and pool_token_id in toks:
+                toks = [t for t in toks if t != pool_token_id]
             if len(toks) > max_item_tokens - 1:
                 toks = toks[: max_item_tokens - 1]
                 n_trunc_items += 1

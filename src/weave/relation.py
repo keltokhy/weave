@@ -434,8 +434,11 @@ class Relation:
             if len(positions) == 1 or self.matrix is None:
                 best = positions[0]
             else:
-                sub = np.nan_to_num(self.matrix[np.ix_(positions, positions)], nan=0.0)
-                best = positions[int(np.argmax(sub.mean(axis=1)))]
+                sub = self.matrix[np.ix_(positions, positions)].astype(np.float64)
+                obs_m = np.isfinite(sub)
+                cnts = np.maximum(1, obs_m.sum(axis=1))
+                means = np.where(obs_m, sub, 0.0).sum(axis=1) / cnts
+                best = positions[int(np.argmax(means))]
             out.append(dict(self._rows[best]) if self._rows is not None else self.items[best])
         return out
 
