@@ -8,7 +8,7 @@ leave genuine non-matches unmatched, and refine borderline rows in 1 line.
 import os
 from weave import Weave
 
-MODEL = os.environ.get("WEAVE_MODEL", "eltokh7/weave-8b-v0.1")
+MODEL = os.environ.get("WEAVE_MODEL", "eltokh7/weave-8b-v0.2")
 
 compustat = [
     {"gvkey": "G01", "conm": "International Business Machines Corp.", "state": "NY"},

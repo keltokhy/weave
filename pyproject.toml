@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "weave-ai"
-version = "0.1.0"
+version = "0.2.0"
 description = "Weave: A Large Relational Model — N items to calibrated N x N relationship matrices in one forward pass"
 readme = "README.md"
 license = { text = "CC-BY-NC-4.0" }
@@ -21,7 +21,7 @@ keywords = [
 ]
 dependencies = [
     "torch>=2.6.0",
-    "transformers>=4.51.0",
+    "transformers>=4.56.2",
     "peft>=0.14.0",
     "safetensors>=0.4.5",
     "huggingface_hub>=0.29.0",
@@ -39,6 +39,24 @@ weave = "weave.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/weave"]
+
+[tool.hatch.build.targets.sdist]
+ignore-vcs = true
+only-include = [
+    "src/weave",
+    "README.md",
+    "MODEL_CARD.md",
+    "LICENSE",
+    "pyproject.toml",
+    "examples",
+    "docs/assets/weave-cover.png",
+]
+exclude = [
+    "**/__pycache__",
+    "**/*.pyc",
+    "/uv.lock",
+    "/.gitignore",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -8,7 +8,7 @@ embeddings cannot do. Also demonstrates calibrated precision cutoffs and `.revie
 import os
 from weave import Weave
 
-MODEL = os.environ.get("WEAVE_MODEL", "eltokh7/weave-8b-v0.1")
+MODEL = os.environ.get("WEAVE_MODEL", "eltokh7/weave-8b-v0.2")
 
 answers = [
     {"id": "R01", "text": "Half the rent for twice the space. Easily the best move I ever made."},

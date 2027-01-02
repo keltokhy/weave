@@ -1600,7 +1600,11 @@ def choo_siow_log_matching(
                 hess[:nl, nl:] = p
                 hess[nl:, :nl] = p.T
                 g = torch.cat([ga, gb], dim=0)
-                step = torch.linalg.solve(hess + 1e-6 * eye, -g)
+                _lhs = hess + 1e-6 * eye
+                if _lhs.device.type == "mps":
+                    step = torch.linalg.solve(_lhs.cpu(), (-g).cpu()).to(_lhs.device)
+                else:
+                    step = torch.linalg.solve(_lhs, -g)
 
                 step = step * (2.0 / step.abs().max().clamp(min=2.0))
                 la = la + step[:nl]
@@ -1620,7 +1624,11 @@ def choo_siow_log_matching(
             p_diff = (lw + la[:, None] + lb[None, :]).exp()
             ga_diff = p_diff.sum(dim=1) + (2.0 * la).exp() - 1.0
             gb_diff = p_diff.sum(dim=0) + (2.0 * lb).exp() - 1.0
-            delta = torch.linalg.solve(hess_star, -torch.cat([ga_diff, gb_diff], dim=0))
+            _rhs = -torch.cat([ga_diff, gb_diff], dim=0)
+            if hess_star.device.type == "mps":
+                delta = torch.linalg.solve(hess_star.cpu(), _rhs.cpu()).to(hess_star.device)
+            else:
+                delta = torch.linalg.solve(hess_star, _rhs)
             la_out = la + delta[:nl]
             lb_out = lb + delta[nl:]
         else:
@@ -2409,6 +2417,8 @@ class WeaveModel(nn.Module):
                 weave_immutable_header=imm_hdr,
                 weave_grid_width=batch.item_mask.shape[1] + 1,
             )
+            if isinstance(h, tuple):
+                h = h[0]
         return h, pos_emb
 
     def _run_upper_backbone(
@@ -2465,6 +2475,8 @@ class WeaveModel(nn.Module):
                 weave_immutable_header=imm_hdr,
                 weave_grid_width=batch.item_mask.shape[1] + 1,
             )
+            if isinstance(h, tuple):
+                h = h[0]
         return core.norm(h)
 
     def _run_upper_with_loops(

@@ -9,7 +9,7 @@ and uses `w.index().add()` to place a newly released statement without re-runnin
 import os
 from weave import Weave
 
-MODEL = os.environ.get("WEAVE_MODEL", "eltokh7/weave-8b-v0.1")
+MODEL = os.environ.get("WEAVE_MODEL", "eltokh7/weave-8b-v0.2")
 
 fomc_sentences = [
     {"id": "H1", "text": "Inflation is much too high, and we are strongly committed to restoring price stability even if tighter policy slows growth."},
@@ -23,7 +23,7 @@ fomc_sentences = [
     {"id": "N3", "text": "In determining the extent of any additional policy firming, the Committee will take into account cumulative tightening and policy lags."},
     {"id": "N4", "text": "Economic activity has been expanding at a solid pace, job gains have moderated, and inflation has eased somewhat but remains elevated."},
     {"id": "D1", "text": "The Committee has gained greater confidence that inflation is moving sustainably toward 2 percent and decided to lower the target range by 25 basis points."},
-    {"id": "D2", "text": "Downside risks to employment have increased, and the Committee does not seek or welcome further cooling in labor market conditions."},
+    {"id": "D02", "text": "Downside risks to employment have increased, and the Committee does not seek or welcome further cooling in labor market conditions."},
     {"id": "D3", "text": "In light of the progress on inflation and the balance of risks, the Committee decided to lower the target range by 50 basis points."},
     {"id": "D4", "text": "The Committee expects to maintain an accommodative stance of monetary policy until inflation averages 2 percent over time and maximum employment is reached."},
     {"id": "D5", "text": "The Federal Reserve is committed to using its full range of tools to support the U.S. economy in this challenging time."},

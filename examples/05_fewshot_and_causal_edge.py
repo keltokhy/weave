@@ -9,7 +9,7 @@ vs Deep (2-pass) modes.
 import os
 from weave import Weave
 
-MODEL = os.environ.get("WEAVE_MODEL", "eltokh7/weave-8b-v0.1")
+MODEL = os.environ.get("WEAVE_MODEL", "eltokh7/weave-8b-v0.2")
 
 listings = [
     {"id": "A01", "text": "Corner 2BR with balcony, 3 min to express subway, quiet tree-lined street, dishwasher, $2,850/mo."},

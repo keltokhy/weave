@@ -11,8 +11,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .engine import Weave, _validate_prob_param, _validate_strategy
+from .engine import (
+    Weave,
+    _validate_prob_param,
+    _validate_strategy,
+    _validate_v02_export_manifest,
+    _validate_v02_manifest_relpath,
+)
 from .relation import extract_records, parse_label, resolve_examples
+from .v02_modules import (
+    V02_EXPORT_FORMAT_VERSION_V2,
+    V02_HEAD_BUNDLE_FILENAME,
+    V02_MANIFEST_FILENAME,
+)
 
 _HEADER_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,40}$")
 
@@ -235,16 +246,75 @@ def _run_doctor() -> int:
             pass
     model_env = os.environ.get("WEAVE_MODEL")
     ckpt_status = "not set"
+    doctor_exit_code = 0
     if model_env:
         p = Path(model_env)
         if p.is_dir():
-            has_meta = (p / "meta.json").is_file()
-            has_head = (p / "weave_head.safetensors").is_file()
+            manifest_path = p / V02_MANIFEST_FILENAME
             has_cal = (p / "signed_calibration.json").is_file()
-            ckpt_status = f"local dir (meta={has_meta}, head={has_head}, calibration={has_cal})"
+            if manifest_path.is_file():
+                try:
+                    manifest = _validate_v02_export_manifest(p, verify_checksums=False)
+                    sha_map = manifest.get("sha256")
+                    if not isinstance(sha_map, dict) or not sha_map:
+                        raise ValueError(f"{V02_MANIFEST_FILENAME} missing non-empty 'sha256' checksum table.")
+                    artifacts = manifest["artifacts"]
+                    is_v2_man = manifest.get("format_version") == V02_EXPORT_FORMAT_VERSION_V2
+                    bb_rel = _validate_v02_manifest_relpath(
+                        artifacts.get("backbone_dir") or "backbone",
+                        label=f"{V02_MANIFEST_FILENAME}.artifacts.backbone_dir",
+                    )
+                    head_rel = _validate_v02_manifest_relpath(
+                        artifacts.get("head_safetensors") or V02_HEAD_BUNDLE_FILENAME,
+                        label=f"{V02_MANIFEST_FILENAME}.artifacts.head_safetensors",
+                    )
+                    cal_rel_raw = artifacts.get("signed_calibration")
+                    cal_rel = (
+                        _validate_v02_manifest_relpath(
+                            cal_rel_raw,
+                            label=f"{V02_MANIFEST_FILENAME}.artifacts.signed_calibration",
+                        )
+                        if cal_rel_raw is not None
+                        else None
+                    )
+                    has_bb = (p / bb_rel / "config.json").is_file()
+                    has_head = (p / head_rel).is_file()
+                    has_v02_cal = (p / cal_rel).is_file() if cal_rel else (False if is_v2_man else has_cal)
+                    rb_rel_raw = artifacts.get("role_binder_safetensors")
+                    if rb_rel_raw is not None:
+                        rb_rel = _validate_v02_manifest_relpath(
+                            rb_rel_raw,
+                            label=f"{V02_MANIFEST_FILENAME}.artifacts.role_binder_safetensors",
+                        )
+                        has_rb = (p / rb_rel).is_file()
+                        ckpt_status = (
+                            f"local v0.2 dir (manifest=True, verification=full, backbone={has_bb}, "
+                            f"head={has_head}, calibration={has_v02_cal}, role_binder={has_rb})"
+                        )
+                        if not (has_bb and has_head and has_rb):
+                            doctor_exit_code = 1
+                    else:
+                        ckpt_status = (
+                            f"local v0.2 dir (manifest=True, verification=structural, backbone={has_bb}, "
+                            f"head={has_head}, calibration={has_v02_cal})"
+                        )
+                        if not (has_bb and has_head):
+                            doctor_exit_code = 1
+                except Exception as exc:
+                    ckpt_status = f"local v0.2 dir (manifest=invalid: {type(exc).__name__})"
+                    doctor_exit_code = 1
+            else:
+                has_meta = (p / "meta.json").is_file()
+                has_head = (p / "weave_head.safetensors").is_file()
+                ckpt_status = f"local dir (meta={has_meta}, head={has_head}, calibration={has_cal})"
+                if not (has_meta and has_head):
+                    doctor_exit_code = 1
         else:
             ckpt_status = f"remote repo ({model_env})"
+    from . import __version__
+
     info = {
+        "weave": __version__,
         "python": platform.python_version(),
         "torch": torch.__version__,
         "device": dev,
@@ -252,7 +322,7 @@ def _run_doctor() -> int:
         "WEAVE_MODEL": ckpt_status,
     }
     print(json.dumps(info, indent=2))
-    return 0
+    return doctor_exit_code
 
 
 def _add_common_args(p: argparse.ArgumentParser) -> None:
@@ -342,6 +412,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_edge.add_argument("--precision", type=float, default=None)
     p_edge.add_argument("--review-out", default=None)
     p_edge.add_argument("--hard-clamp", action="store_true")
+    p_edge.add_argument("--is-dag", action="store_true", help="Enforce 3-way mutual exclusion on DAG edge graphs")
+    p_edge.add_argument(
+        "--role-binding",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly enable (--role-binding) or disable (--no-role-binding) the edge role binder sidecar",
+    )
     _add_common_args(p_edge)
 
     p_stance = sub.add_parser("stance", help="Map support/oppose graphs and opposing camps")
@@ -473,6 +550,8 @@ def main(argv: list[str] | None = None) -> int:
             threshold=args.threshold,
             precision=args.precision,
             hard_clamp=args.hard_clamp,
+            is_dag=args.is_dag,
+            role_binding=args.role_binding,
             progress=prog,
         )
     elif args.verb == "stance":

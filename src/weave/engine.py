@@ -1,20 +1,43 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import hashlib
 import json
 import math
+import os
+import re
+import tempfile
 import time
 from collections import defaultdict
-from pathlib import Path
+from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Sequence
 
 import numpy as np
 import torch
+from safetensors.torch import load as safetensors_load_bytes
 from safetensors.torch import load_file as safetensors_load
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import squareform
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoConfig, AutoModel, AutoTokenizer
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from .edge_role_binder import (
+    ROLE_BINDER_SCHEMA_VERSION,
+    _RoleBinderHandle,
+    canonical_json_bytes,
+    compute_export_parent_sha256,
+    compute_role_binder_spec_sha256,
+    extract_safetensors_metadata_from_bytes,
+    loads_json_strict_no_dupes,
+    validate_role_binder_descriptor,
+)
+from .evidence_packing import (
+    apply_evidence_preservation_to_blocks,
+    preserve_backend_tokenizer_state,
+)
 from .model import WeaveConfig, WeaveModel, choo_siow_log_matching
 from .packing import (
     GENERIC_HINT_CRITERIA,
@@ -26,9 +49,49 @@ from .packing import (
     pack_relational_blocks,
 )
 from .relation import HINT_TO_LABEL, Index, Plan, Relation, extract_records, resolve_examples
+from .v02_modules import (
+    V02_EXPORT_FORMAT_VERSION,
+    V02_EXPORT_FORMAT_VERSION_V2,
+    V02_HEAD_BUNDLE_FILENAME,
+    V02_LICENSE_FILENAME,
+    V02_MANIFEST_FILENAME,
+    V02_ROLE_BINDER_FILENAME,
+    V02_SUPPORTED_EXPORT_FORMAT_VERSIONS,
+    WeaveV02Runtime,
+    attach_v02_modules,
+    compute_deployed_edge_probs,
+    dag_marginal_logits_fp64,
+    is_custom_weave_backbone_param,
+    normalize_v02_head_key,
+    resolve_v02_architecture_flags,
+    verify_and_normalize_dag_flag,
+)
 
 ProgressFn = Callable[[int, int], None]
 VALID_STRATEGIES = ("auto", "exact", "interlaced", "blocking")
+
+_WEAVE_V02_RUN_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_weave_v02_run_ctx",
+    default=None,
+)
+
+_NON_EQUIV_SAME_CRITERION_RE = re.compile(
+    r"(?:\bnegated\s+(?:equivalence|criterion)\b"
+    r"|\bidentify\s+distinct\b"
+    r"|\b(?:output|return|matrix\[i\]\[j\])\s*=?\s*1\s+(?:iff|if\s+and\s+only\s+if|if)\b[^.,;]{0,80}\b(?:not\s+(?:refer\s+to\s+the\s+same|the\s+same|share\s+the\s+same|match)|distinct|different)\b"
+    r"|\b(?:1|positive)\s+(?:iff|if\s+and\s+only\s+if)\s+(?:distinct|different|not\s+same)\b"
+    r"|\bdo\s+not\s+share\s+the\s+same\b"
+    r"|^\s*(?:distinct|different|unrelated|not\s+(?:the\s+)?same)\b"
+    r"|^\s*(?:find|detect|mark|pair|match|flag)\s+(?:all\s+)?(?:distinct|different|unrelated|non-equivalent)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_non_equivalence_same_criterion(criterion: str | None) -> bool:
+    """Return True iff `criterion` expresses distinctness / negated equivalence rather than an equivalence relation."""
+    if not criterion:
+        return False
+    return bool(_NON_EQUIV_SAME_CRITERION_RE.search(str(criterion)))
 
 
 def _default_device() -> torch.device:
@@ -309,6 +372,65 @@ def _aggregate_edge_rooms(
                 obs_count[(gi, gj)] += 1
     logit_means = {k: logit_sum[k] / c for k, c in obs_count.items() if c > 0}
     return logit_means, dict(obs_count)
+
+
+def _aggregate_edge_tiles_preserve_nonfinite(
+    n: int,
+    room_outputs: Sequence[tuple[Sequence[int], np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Aggregate directed `edge` tile logits in FP64 while strictly propagating `NaN`/`Inf`.
+
+    Returns `(z_agg_fp64, obs_mask)` of shape `(n, n)`. Unobserved cells have `obs_mask=False`;
+    any cell with a nonfinite tile observation remains `obs_mask=True` with nonfinite `z_agg`.
+    """
+    logit_sum = np.zeros((n, n), dtype=np.float64)
+    obs_count = np.zeros((n, n), dtype=np.int32)
+    has_nan = np.zeros((n, n), dtype=bool)
+    has_posinf = np.zeros((n, n), dtype=bool)
+    has_neginf = np.zeros((n, n), dtype=bool)
+    for room, mat in room_outputs:
+        r_idx = np.asarray(room, dtype=np.int64)
+        m = int(r_idx.size)
+        if m < 2:
+            continue
+        el = np.asarray(mat[:m, :m], dtype=np.float64)
+        off_m = ~np.eye(m, dtype=bool)
+        gi = np.broadcast_to(r_idx[:, None], (m, m))[off_m]
+        gj = np.broadcast_to(r_idx[None, :], (m, m))[off_m]
+        vals = el[off_m]
+        valid_g = (gi >= 0) & (gi < n) & (gj >= 0) & (gj < n) & (gi != gj)
+        gi, gj, vals = gi[valid_g], gj[valid_g], vals[valid_g]
+        fin = np.isfinite(vals)
+        if np.any(fin):
+            np.add.at(logit_sum, (gi[fin], gj[fin]), vals[fin])
+            np.add.at(obs_count, (gi[fin], gj[fin]), 1)
+        if not np.all(fin):
+            bad = ~fin
+            b_vals = vals[bad]
+            b_gi, b_gj = gi[bad], gj[bad]
+            m_nan = np.isnan(b_vals)
+            m_pinf = np.isposinf(b_vals)
+            m_ninf = np.isneginf(b_vals)
+            if np.any(m_nan):
+                has_nan[b_gi[m_nan], b_gj[m_nan]] = True
+            if np.any(m_pinf):
+                has_posinf[b_gi[m_pinf], b_gj[m_pinf]] = True
+            if np.any(m_ninf):
+                has_neginf[b_gi[m_ninf], b_gj[m_ninf]] = True
+
+    any_nf = has_nan | has_posinf | has_neginf
+    obs_mask = (obs_count > 0) | any_nf
+    z_agg = np.full((n, n), np.nan, dtype=np.float64)
+    fin_cells = (obs_count > 0) & (~any_nf)
+    if np.any(fin_cells):
+        z_agg[fin_cells] = logit_sum[fin_cells] / obs_count[fin_cells]
+    if np.any(has_posinf & (~has_nan) & (~has_neginf)):
+        z_agg[has_posinf & (~has_nan) & (~has_neginf)] = np.inf
+    if np.any(has_neginf & (~has_nan) & (~has_posinf)):
+        z_agg[has_neginf & (~has_nan) & (~has_posinf)] = -np.inf
+    if np.any(has_nan | (has_posinf & has_neginf)):
+        z_agg[has_nan | (has_posinf & has_neginf)] = np.nan
+    return z_agg, obs_mask
 
 
 def _aggregate_stance_rooms(
@@ -663,6 +785,20 @@ def _cluster_from_pairs(
     return kept, sorted([sorted(g) for g in groups.values()], key=lambda g: (-len(g), g[0]))
 
 
+def _validate_link_decode(decode: str) -> str:
+    d = str(decode).lower().strip()
+    if d not in ("partial", "full", "scores"):
+        raise ValueError(f"Unknown link decode mode {decode!r}; expected 'partial', 'full', or 'scores'.")
+    return d
+
+
+def _safe_unmatched_log(val: Any) -> float:
+    v = float(val)
+    if not math.isfinite(v):
+        v = 1.0
+    return math.log(max(v, 1e-12))
+
+
 def _solve_link_assignment(
     p_mat: np.ndarray,
     p_unm_l: np.ndarray,
@@ -670,7 +806,11 @@ def _solve_link_assignment(
     threshold: float,
     forced_pairs: list[tuple[int, int]],
     forbidden: set[tuple[int, int]],
+    decode: str = "partial",
+    p_unm_r: np.ndarray | None = None,
+    min_prob: float | None = None,
 ) -> list[tuple[int, int, float]]:
+    eff_decode = _validate_link_decode(decode)
     nl, nr = p_mat.shape
     if nl == 0 or nr == 0:
         return []
@@ -690,46 +830,120 @@ def _solve_link_assignment(
             if hi in seen_l:
                 raise ValueError("Contradictory n:1 confirmed links: left endpoint forced to multiple partners.")
             seen_l.add(hi)
+    elif cardinality != "n:m":
+        raise ValueError(f"Unknown cardinality {cardinality!r}; expected '1:1', 'n:1', or 'n:m'.")
+    if eff_decode == "full" and cardinality == "n:m":
+        raise ValueError("decode='full' is only supported for cardinality='1:1' or 'n:1'.")
 
-    allowed = (p_mat >= threshold) & np.isfinite(p_mat)
+    if eff_decode == "scores":
+        return []
+
+    tie_tol = 1e-12
+    thr_f = float(threshold)
+    if thr_f <= 0.0:
+        lam = -float("inf")
+    elif thr_f >= 1.0:
+        lam = float("inf")
+    else:
+        lam = math.log(thr_f / (1.0 - thr_f))
+
+    obs_mask = np.isfinite(p_mat)
+    safe_p = np.where(obs_mask, p_mat, -1.0)
+    if cardinality in ("1:1", "n:1"):
+        allowed = obs_mask.copy()
+        if min_prob is not None and eff_decode != "full":
+            allowed &= safe_p >= float(min_prob)
+    else:
+        eff_min_p = thr_f if min_prob is None else max(thr_f, float(min_prob))
+        allowed = obs_mask & (safe_p >= eff_min_p)
     for i, j in forbidden:
         allowed[i, j] = False
     for i, j in forced_pairs:
         allowed[i, j] = True
 
     if cardinality == "1:1":
-        neg_inf = -1e9
-        aug = np.full((nl, nr + nl), neg_inf, dtype=np.float64)
-        for i in range(nl):
-            aug[i, nr + i] = math.log(max(float(p_unm_l[i]), 1e-12))
-            for j in range(nr):
-                if allowed[i, j]:
-                    aug[i, j] = math.log(max(float(p_mat[i, j]), 1e-12))
-        for i, j in forced_pairs:
-            aug[i, :] = neg_inf
-            aug[:, j] = neg_inf
-            aug[i, j] = 0.0
-        rows, cols = linear_sum_assignment(-aug)
-        pairs = [(int(i), int(j), float(p_mat[i, j])) for i, j in zip(rows, cols) if j < nr and allowed[i, j]]
+        if eff_decode == "full":
+            n_max = min(nl, nr)
+            match_bonus = 32.0 * float(n_max + 1)
+            neg_inf = -max(1e12, float(nl + nr + 1) * match_bonus * 10.0)
+            aug = np.full((nl, nr + nl), neg_inf, dtype=np.float64)
+            for i in range(nl):
+                aug[i, nr + i] = 0.0
+                for j in range(nr):
+                    if allowed[i, j]:
+                        pv = float(safe_p[i, j]) if obs_mask[i, j] else 1.0
+                        aug[i, j] = match_bonus + math.log(max(pv, 1e-12))
+            for i, j in forced_pairs:
+                aug[i, :] = neg_inf
+                aug[:, j] = neg_inf
+                aug[i, j] = match_bonus
+            rows, cols = linear_sum_assignment(-aug)
+            pairs = [
+                (int(i), int(j), float(safe_p[i, j]) if obs_mask[i, j] else 1.0)
+                for i, j in zip(rows, cols)
+                if j < nr and allowed[i, j]
+            ]
+        else:
+            n_max = min(nl, nr)
+            match_bonus = 64.0 * float(n_max + 1)
+            neg_inf = -max(1e12, float(nl + nr + 1) * match_bonus * 10.0)
+            aug = np.full((nl, nr + nl), neg_inf, dtype=np.float64)
+            phi = np.full((nl, nr), -float("inf"), dtype=np.float64)
+            log_ur = [_safe_unmatched_log(p_unm_r[j]) for j in range(nr)] if p_unm_r is not None else None
+            for i in range(nl):
+                aug[i, nr + i] = 0.0
+                log_ul = _safe_unmatched_log(p_unm_l[i])
+                for j in range(nr):
+                    if allowed[i, j]:
+                        pv = float(safe_p[i, j]) if obs_mask[i, j] else 1.0
+                        if log_ur is not None:
+                            phi_ij = math.log(max(pv, 1e-12)) - 0.5 * log_ul - 0.5 * log_ur[j]
+                        else:
+                            phi_ij = math.log(max(pv, 1e-12)) - log_ul
+                        phi[i, j] = phi_ij
+                        if lam == -float("inf"):
+                            aug[i, j] = match_bonus + phi_ij
+                        elif lam < float("inf"):
+                            net = phi_ij - lam
+                            if net > tie_tol:
+                                aug[i, j] = net
+            for i, j in forced_pairs:
+                aug[i, :] = neg_inf
+                aug[:, j] = neg_inf
+                aug[i, j] = match_bonus if lam == -float("inf") else 0.0
+            rows, cols = linear_sum_assignment(-aug)
+            pairs = [
+                (int(i), int(j), float(safe_p[i, j]) if obs_mask[i, j] else 1.0)
+                for i, j in zip(rows, cols)
+                if j < nr
+                and allowed[i, j]
+                and ((i, j) in forced_set or thr_f <= 0.0 or (thr_f < 1.0 and (phi[i, j] - lam) > tie_tol))
+            ]
     elif cardinality == "n:1":
         pairs = []
         forced_l = {hi: hj for hi, hj in forced_pairs}
         for i in range(nl):
             if i in forced_l:
                 hj = forced_l[i]
-                pairs.append((i, hj, float(p_mat[i, hj])))
+                pairs.append((i, hj, float(safe_p[i, hj]) if obs_mask[i, hj] else 1.0))
                 continue
             valid_j = np.where(allowed[i])[0]
             if valid_j.size == 0:
                 continue
-            best_j = int(valid_j[np.argmax(p_mat[i, valid_j])])
-            if float(p_mat[i, best_j]) >= float(p_unm_l[i]):
-                pairs.append((i, best_j, float(p_mat[i, best_j])))
-    elif cardinality == "n:m":
-        ii, jj = np.nonzero(allowed)
-        pairs = [(int(i), int(j), float(p_mat[i, j])) for i, j in zip(ii, jj)]
+            best_j = int(valid_j[np.argmax(safe_p[i, valid_j])])
+            best_p = float(safe_p[i, best_j])
+            if eff_decode == "full" or thr_f <= 0.0:
+                pairs.append((i, best_j, best_p))
+            elif thr_f < 1.0:
+                margin = math.log(max(best_p, 1e-12)) - _safe_unmatched_log(p_unm_l[i])
+                if (margin - lam) > tie_tol:
+                    pairs.append((i, best_j, best_p))
     else:
-        raise ValueError(f"Unknown cardinality {cardinality!r}; expected '1:1', 'n:1', or 'n:m'.")
+        ii, jj = np.nonzero(allowed)
+        pairs = [
+            (int(i), int(j), float(safe_p[i, j]) if obs_mask[i, j] else 1.0)
+            for i, j in zip(ii, jj)
+        ]
     pairs.sort(key=lambda x: -x[2])
     return pairs
 
@@ -863,28 +1077,688 @@ def _chunked_topk_neighbors(emb_q: np.ndarray, emb_k: np.ndarray, top_k: int, ch
     return out
 
 
-def _validate_calibration(cal: dict[str, Any]) -> dict[str, dict[str, float]]:
+_SIGNED_CAL_FLAT_KEYS: frozenset[str] = frozenset(
+    {
+        "pres_temp",
+        "presence_temp",
+        "pres_bias",
+        "presence_bias",
+        "presence_scale",
+        "sign_temp",
+        "sign_bias",
+        "sign_scale",
+    }
+)
+
+
+def _validate_calibration_bucket(bucket_label: str, cfg: Mapping[str, Any]) -> None:
+    for tk in ("pres_temp", "presence_temp", "sign_temp"):
+        if tk in cfg:
+            v = float(cfg[tk])
+            if not math.isfinite(v) or v <= 0.0:
+                raise ValueError(f"Invalid calibration {bucket_label}.{tk}={v!r} (must be finite and > 0).")
+    for sk in ("presence_scale", "sign_scale"):
+        if sk in cfg:
+            v = float(cfg[sk])
+            if not math.isfinite(v) or v <= 0.0:
+                raise ValueError(f"Invalid calibration {bucket_label}.{sk}={v!r} (must be finite and > 0).")
+    for bk in ("pres_bias", "presence_bias", "sign_bias"):
+        if bk in cfg:
+            v = float(cfg[bk])
+            if not math.isfinite(v):
+                raise ValueError(f"Invalid calibration {bucket_label}.{bk}={v!r} (must be finite).")
+
+
+def _validate_calibration(cal: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(cal, dict):
         raise ValueError("signed_calibration.json must be a JSON object.")
-    buckets: dict[str, dict[str, float]] = {}
+    buckets: dict[str, dict[str, Any]] = {}
     for bucket, cfg in cal.items():
         if not isinstance(cfg, dict):
             continue
-        for tk in ("pres_temp", "sign_temp"):
-            if tk in cfg:
-                v = float(cfg[tk])
-                if not math.isfinite(v) or v <= 0.0:
-                    raise ValueError(f"Invalid calibration {bucket}.{tk}={v!r} (must be finite and > 0).")
-        for bk in ("pres_bias", "sign_bias"):
-            if bk in cfg:
-                v = float(cfg[bk])
-                if not math.isfinite(v):
-                    raise ValueError(f"Invalid calibration {bucket}.{bk}={v!r} (must be finite).")
-        buckets[bucket] = cfg
-    known_buckets = {"n2", "graph", "holistic"}
-    if not (set(buckets.keys()) & known_buckets):
-        raise ValueError(f"signed_calibration.json contains no recognized buckets ({sorted(known_buckets)}).")
-    return buckets
+        _validate_calibration_bucket(str(bucket), cfg)
+        buckets[str(bucket)] = cfg
+    known_buckets = {"n2", "graph", "holistic", "default"}
+    if set(buckets.keys()) & known_buckets:
+        return buckets
+    if set(cal.keys()) & _SIGNED_CAL_FLAT_KEYS:
+        _validate_calibration_bucket("default", cal)
+        return dict(cal)
+    raise ValueError(f"signed_calibration.json contains no recognized buckets ({sorted(known_buckets)}).")
+
+
+def _extract_signed_cal_params(
+    cal_cfg: Mapping[str, Any] | None,
+    *,
+    is_n2: bool = False,
+) -> tuple[float, float, float, float]:
+    """Return `(pres_scale, pres_bias, sign_scale, sign_bias)` for nested or flat calibration configs."""
+    if not isinstance(cal_cfg, Mapping) or not cal_cfg:
+        return 1.0, 0.0, 1.0, 0.0
+    bucket = "n2" if is_n2 else "graph"
+    sub: Mapping[str, Any] | None = None
+    for cand_key in (bucket, "graph", "default"):
+        cand = cal_cfg.get(cand_key)
+        if isinstance(cand, Mapping) and len(cand) > 0:
+            sub = cand
+            break
+    if sub is None and any(k in cal_cfg for k in _SIGNED_CAL_FLAT_KEYS):
+        sub = cal_cfg
+    if not sub:
+        return 1.0, 0.0, 1.0, 0.0
+
+    if "pres_temp" in sub or "presence_temp" in sub:
+        pt = float(sub.get("pres_temp", sub.get("presence_temp", 1.0)))
+        if not math.isfinite(pt) or pt <= 0.0:
+            raise ValueError(f"Invalid signed calibration pres_temp={pt!r} (must be finite and > 0).")
+        p_scale = 1.0 / pt
+    else:
+        p_scale = float(sub.get("presence_scale", 1.0))
+        if not math.isfinite(p_scale) or p_scale <= 0.0:
+            raise ValueError(f"Invalid signed calibration presence_scale={p_scale!r} (must be finite and > 0).")
+
+    p_bias = float(sub.get("pres_bias", sub.get("presence_bias", 0.0)))
+    if not math.isfinite(p_bias):
+        raise ValueError(f"Invalid signed calibration pres_bias={p_bias!r} (must be finite).")
+
+    if "sign_temp" in sub:
+        st = float(sub["sign_temp"])
+        if not math.isfinite(st) or st <= 0.0:
+            raise ValueError(f"Invalid signed calibration sign_temp={st!r} (must be finite and > 0).")
+        s_scale = 1.0 / st
+    else:
+        s_scale = float(sub.get("sign_scale", 1.0))
+        if not math.isfinite(s_scale) or s_scale <= 0.0:
+            raise ValueError(f"Invalid signed calibration sign_scale={s_scale!r} (must be finite and > 0).")
+
+    s_bias = float(sub.get("sign_bias", 0.0))
+    if not math.isfinite(s_bias):
+        raise ValueError(f"Invalid signed calibration sign_bias={s_bias!r} (must be finite).")
+
+    return p_scale, p_bias, s_scale, s_bias
+
+
+def _validate_verb_calibration(vc: Any) -> dict[str, dict[str, Any]]:
+    """Validate optional per-verb temperature/bias calibration loaded from verb_calibration.json."""
+    if not isinstance(vc, dict):
+        raise ValueError("verb_calibration.json must be a JSON object.")
+    validated: dict[str, dict[str, Any]] = {}
+    for verb_key, cfg in vc.items():
+        if not isinstance(cfg, dict):
+            continue
+        label = str(verb_key)
+        if "temp" in cfg:
+            t_val = float(cfg["temp"])
+            if not math.isfinite(t_val) or t_val <= 0.0:
+                raise ValueError(f"Invalid verb_calibration {label}.temp={t_val!r} (must be finite and > 0).")
+        if "bias" in cfg:
+            b_val = float(cfg["bias"])
+            if not math.isfinite(b_val):
+                raise ValueError(f"Invalid verb_calibration {label}.bias={b_val!r} (must be finite).")
+        if label in ("stance", "signed_edge"):
+            _validate_calibration_bucket(label, cfg)
+            for bname in ("n2", "graph", "holistic", "default"):
+                sub = cfg.get(bname)
+                if isinstance(sub, dict):
+                    _validate_calibration_bucket(f"{label}.{bname}", sub)
+        validated[label] = dict(cfg)
+    return validated
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_v02_manifest_relpath(rel_path: Any, *, label: str) -> str:
+    if not isinstance(rel_path, str) or not rel_path:
+        raise ValueError(f"Invalid empty or non-string relative path in {label}")
+    if "\\" in rel_path or "\x00" in rel_path:
+        raise ValueError(f"Non-canonical relative path in {label}")
+    if rel_path.startswith("/") or rel_path.endswith("/") or "//" in rel_path:
+        raise ValueError(f"Non-canonical relative path in {label}")
+    if Path(rel_path).is_absolute():
+        raise ValueError(f"Absolute path forbidden in {label}")
+    for seg in rel_path.split("/"):
+        if not seg or seg in (".", ".."):
+            raise ValueError(f"Non-canonical path segment in {label}")
+    if PurePosixPath(rel_path).as_posix() != rel_path:
+        raise ValueError(f"Non-canonical POSIX relative path in {label}")
+    return rel_path
+
+
+def _resolve_v02_manifest_file(
+    root: Path,
+    rel_path: Any,
+    *,
+    label: str,
+    allow_hf_blobs: bool = False,
+) -> tuple[str, Path]:
+    canon = _validate_v02_manifest_relpath(rel_path, label=label)
+    parts = canon.split("/")
+    cur = root
+    for seg in parts[:-1]:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise ValueError(f"Symlink alias forbidden in {label}: {canon!r}")
+    leaf = cur / parts[-1]
+    if leaf.is_symlink():
+        if not allow_hf_blobs:
+            raise ValueError(f"Symlink alias forbidden in {label}: {canon!r}")
+        if len(root.parents) < 2:
+            raise ValueError(f"Symlink alias forbidden in {label}: {canon!r}")
+        allowed_blobs_dirs = [(root.parents[1] / "blobs").resolve()]
+        if len(root.parents) >= 3 and root.parents[0].name == "snapshots":
+            allowed_blobs_dirs.append((root.parents[2] / "blobs").resolve())
+        try:
+            fp = leaf.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"File listed in {label} is missing: {canon}") from exc
+        if not fp.is_file():
+            raise ValueError(f"Symlink target must be a regular file in {label}: {canon!r}")
+        if not any(fp.is_relative_to(bd) and fp != bd for bd in allowed_blobs_dirs):
+            raise ValueError(f"Symlink alias outside HF blobs cache forbidden in {label}: {canon!r}")
+        return canon, fp
+
+    fp = leaf.resolve()
+    if not fp.is_relative_to(root):
+        raise ValueError(f"Path traversal forbidden in {label}: {canon!r}")
+    if fp.relative_to(root).as_posix() != canon:
+        raise ValueError(f"Aliased manifest path in {label}: {canon!r}")
+    if not fp.is_file():
+        raise FileNotFoundError(f"File listed in {label} is missing: {canon}")
+    return canon, fp
+
+
+def _loads_json_strict_no_dupes(raw: bytes | str, *, label: str) -> Any:
+    return loads_json_strict_no_dupes(raw, label=label)
+
+
+def _compute_v02_parent_sha256(manifest: Mapping[str, Any]) -> str:
+    return compute_export_parent_sha256(manifest)
+
+
+def _stat_dir_inode(path: Path) -> tuple[int, int]:
+    st = os.stat(path)
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def _resolve_role_binder_load_mode(role_binder: str = "auto", role_binder_mode: str | None = None) -> str:
+    rb_norm = str(role_binder).strip().lower().replace("-", "_")
+    valid = ("auto", "off", "calibrated", "required")
+    if rb_norm not in valid:
+        raise ValueError(f"Unsupported role_binder={role_binder!r}; expected one of {valid}.")
+    if role_binder_mode is None:
+        return rb_norm
+    rbm_norm = str(role_binder_mode).strip().lower().replace("-", "_")
+    if rbm_norm not in valid:
+        raise ValueError(f"Unsupported role_binder_mode={role_binder_mode!r}; expected one of {valid}.")
+    if rb_norm != "auto" and rb_norm != rbm_norm:
+        if {rb_norm, rbm_norm} == {"calibrated", "required"}:
+            return "calibrated"
+        raise ValueError(
+            f"Conflicting role_binder={role_binder!r} and role_binder_mode={role_binder_mode!r}."
+        )
+    return rbm_norm
+
+
+def _load_v02_backbone_from_verified_bytes(
+    *,
+    bb_rel: str,
+    verified_bytes: dict[str, bytes],
+    dtype: torch.dtype,
+) -> torch.nn.Module:
+    """Reconstruct HuggingFace backbone strictly from verified in-memory config & safetensors bytes."""
+    cfg_rel = f"{bb_rel}/config.json"
+    cfg_raw = verified_bytes.get(cfg_rel)
+    if cfg_raw is None:
+        raise FileNotFoundError(f"Missing verified backbone config bytes for {cfg_rel!r}")
+    cfg_dict = _loads_json_strict_no_dupes(cfg_raw, label=cfg_rel)
+    if not isinstance(cfg_dict, dict):
+        raise TypeError(f"Invalid backbone config JSON in {cfg_rel!r}")
+    model_type = cfg_dict.get("model_type")
+    if isinstance(model_type, str) and model_type in CONFIG_MAPPING:
+        hf_cfg = CONFIG_MAPPING[model_type].from_dict(cfg_dict)
+    elif isinstance(model_type, str) and model_type:
+        hf_cfg = AutoConfig.for_model(model_type, **cfg_dict)
+    else:
+        raise ValueError(f"Unsupported or missing 'model_type' in {cfg_rel!r}: {model_type!r}")
+
+    index_rel = f"{bb_rel}/model.safetensors.index.json"
+    expected_index_keys: set[str] | None = None
+    if index_rel in verified_bytes:
+        idx_obj = _loads_json_strict_no_dupes(verified_bytes[index_rel], label=index_rel)
+        wmap = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+        if not isinstance(wmap, dict) or not wmap:
+            raise ValueError(f"Invalid sharded backbone index in {index_rel!r}")
+        expected_index_keys = set(wmap.keys())
+        shard_rels = sorted(
+            {
+                _validate_v02_manifest_relpath(f"{bb_rel}/{shard_name}", label=f"{index_rel}.weight_map")
+                for shard_name in wmap.values()
+            }
+        )
+    else:
+        shard_rels = sorted(
+            rel for rel in verified_bytes if rel.startswith(f"{bb_rel}/") and rel.endswith(".safetensors")
+        )
+    if not shard_rels:
+        raise ValueError(f"No verified backbone safetensors shard bytes available under {bb_rel!r}")
+
+    merged_sd: dict[str, torch.Tensor] = {}
+    for srel in shard_rels:
+        sbytes = verified_bytes.pop(srel, None)
+        if sbytes is None:
+            raise ValueError(f"Missing verified backbone shard bytes for {srel!r}")
+        shard_sd = safetensors_load_bytes(sbytes)
+        for tk, tv in shard_sd.items():
+            if tk in merged_sd:
+                raise ValueError("Duplicate tensor key across verified backbone shards")
+            merged_sd[tk] = tv.to(dtype=dtype) if tv.is_floating_point() else tv
+
+    if expected_index_keys is not None and set(merged_sd.keys()) != expected_index_keys:
+        missing_idx = sorted(expected_index_keys - set(merged_sd.keys()))
+        extra_idx = sorted(set(merged_sd.keys()) - expected_index_keys)
+        raise ValueError(
+            f"Verified backbone shard tensor keys disagree with {index_rel}: "
+            f"missing_count={len(missing_idx)}, extra_count={len(extra_idx)}"
+        )
+
+    with torch.device("meta"):
+        backbone = AutoModel.from_config(hf_cfg)
+
+    bb_keys = set(backbone.state_dict().keys())
+    if merged_sd and not (set(merged_sd.keys()) & bb_keys):
+        if all(k.startswith("model.") for k in merged_sd) and (
+            {k.removeprefix("model.") for k in merged_sd} & bb_keys
+        ):
+            merged_sd = {k.removeprefix("model."): v for k, v in merged_sd.items()}
+        elif all(k.startswith("model.") for k in bb_keys) and ({f"model.{k}" for k in merged_sd} & bb_keys):
+            merged_sd = {f"model.{k}": v for k, v in merged_sd.items()}
+
+    missing, unexpected = backbone.load_state_dict(merged_sd, strict=False, assign=True)
+    for _mname, mod in backbone.named_modules():
+        meta_buf_keys = [bk for bk, bv in mod._buffers.items() if bv is not None and bv.device.type == "meta"]
+        if not meta_buf_keys:
+            continue
+        fresh_mod = None
+        for ctor_call in (
+            lambda m=mod: type(m)(config=hf_cfg),
+            lambda m=mod: type(m)(hf_cfg),
+        ):
+            with contextlib.suppress(TypeError, ValueError):
+                fresh_mod = ctor_call()
+                break
+        if fresh_mod is not None:
+            for bk in meta_buf_keys:
+                if bk in fresh_mod._buffers and fresh_mod._buffers[bk] is not None:
+                    mod._buffers[bk] = fresh_mod._buffers[bk].clone()
+
+    if hasattr(backbone, "tie_weights"):
+        with contextlib.suppress(TypeError, AttributeError):
+            backbone.tie_weights()
+
+    meta_params = [k for k, p in backbone.named_parameters() if p.device.type == "meta"]
+    meta_bufs = [k for k, b in backbone.named_buffers() if b.device.type == "meta"]
+    if unexpected or meta_params or meta_bufs:
+        raise RuntimeError(
+            f"Verified-bytes backbone load incomplete: missing_count={len(missing)}, "
+            f"unexpected_count={len(unexpected)}, meta_params_count={len(meta_params)}, "
+            f"meta_bufs_count={len(meta_bufs)}"
+        )
+    if missing:
+        still_missing = [
+            k for k in missing if k not in backbone.state_dict() or backbone.state_dict()[k].device.type == "meta"
+        ]
+        if still_missing:
+            raise RuntimeError(f"Verified-bytes backbone load missing {len(still_missing)} parameter(s)")
+    return backbone
+
+
+def _validate_and_capture_v02_export_manifest(
+    ckpt: Path,
+    *,
+    verify_checksums: bool,
+    allow_hf_blobs: bool = False,
+) -> tuple[dict[str, Any], dict[str, bytes], Path]:
+    resolved_root = ckpt.resolve(strict=True)
+    root_inode = _stat_dir_inode(resolved_root)
+    manifest_path = resolved_root / V02_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Incomplete Weave v0.2 checkpoint {ckpt}: missing {V02_MANIFEST_FILENAME}")
+    manifest = _loads_json_strict_no_dupes(manifest_path.read_bytes(), label=V02_MANIFEST_FILENAME)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{V02_MANIFEST_FILENAME} must be a JSON object.")
+    fmt_ver = manifest.get("format_version")
+    if fmt_ver not in V02_SUPPORTED_EXPORT_FORMAT_VERSIONS:
+        raise ValueError(
+            f"Unsupported Weave v0.2 manifest format_version: {fmt_ver!r} "
+            f"(expected {V02_EXPORT_FORMAT_VERSION!r})."
+        )
+    if manifest.get("weave_version") != "0.2":
+        raise ValueError(
+            f"Invalid Weave v0.2 export manifest header: weave_version={manifest.get('weave_version')!r}."
+        )
+    if "manifest_version" in manifest:
+        mv = manifest["manifest_version"]
+        if type(mv) is not int or mv != 2:
+            raise ValueError(f"Invalid Weave v0.2 manifest_version: {mv!r} (expected 2).")
+    if manifest.get("backbone_merged") is not True:
+        raise ValueError(
+            f"Invalid Weave v0.2 export manifest header: weave_version={manifest.get('weave_version')!r}, "
+            f"backbone_merged={manifest.get('backbone_merged')!r}."
+        )
+    is_v2 = True
+
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, dict):
+        raise ValueError(f"{V02_MANIFEST_FILENAME} missing valid 'artifacts' object.")
+    bb_rel = _validate_v02_manifest_relpath(
+        artifacts.get("backbone_dir") or "backbone",
+        label=f"{V02_MANIFEST_FILENAME}.artifacts.backbone_dir",
+    )
+    head_rel = _validate_v02_manifest_relpath(
+        artifacts.get("head_safetensors") or V02_HEAD_BUNDLE_FILENAME,
+        label=f"{V02_MANIFEST_FILENAME}.artifacts.head_safetensors",
+    )
+    cal_rel_raw = artifacts.get("signed_calibration")
+    cal_rel = (
+        _validate_v02_manifest_relpath(
+            cal_rel_raw, label=f"{V02_MANIFEST_FILENAME}.artifacts.signed_calibration"
+        )
+        if cal_rel_raw is not None
+        else None
+    )
+    vcal_rel_raw = artifacts.get("verb_calibration")
+    vcal_rel = (
+        _validate_v02_manifest_relpath(
+            vcal_rel_raw, label=f"{V02_MANIFEST_FILENAME}.artifacts.verb_calibration"
+        )
+        if vcal_rel_raw is not None
+        else None
+    )
+    lic_rel_raw = artifacts.get("license")
+    lic_rel = (
+        _validate_v02_manifest_relpath(
+            lic_rel_raw, label=f"{V02_MANIFEST_FILENAME}.artifacts.license"
+        )
+        if lic_rel_raw is not None
+        else None
+    )
+
+    sha_map = manifest.get("sha256")
+    hex64_re = re.compile(r"^[0-9a-f]{64}$")
+
+    # v2 calibration consistency: enforce canonical calibration filenames and reject undeclared sha256 entries!
+    if is_v2:
+        if cal_rel is not None and cal_rel != "signed_calibration.json":
+            raise ValueError(
+                f"{V02_MANIFEST_FILENAME} v2 requires canonical artifacts.signed_calibration "
+                f"'signed_calibration.json' or null, got {cal_rel!r}."
+            )
+        if vcal_rel is not None and vcal_rel != "verb_calibration.json":
+            raise ValueError(
+                f"{V02_MANIFEST_FILENAME} v2 requires canonical artifacts.verb_calibration "
+                f"'verb_calibration.json' or null, got {vcal_rel!r}."
+            )
+    if is_v2 and isinstance(sha_map, dict):
+        if cal_rel is None and "signed_calibration.json" in sha_map:
+            raise ValueError(
+                f"{V02_MANIFEST_FILENAME} includes 'signed_calibration.json' in sha256 "
+                "without declaring artifacts.signed_calibration."
+            )
+        if vcal_rel is None and "verb_calibration.json" in sha_map:
+            raise ValueError(
+                f"{V02_MANIFEST_FILENAME} includes 'verb_calibration.json' in sha256 "
+                "without declaring artifacts.verb_calibration."
+            )
+
+    # Enforce strict all-four-or-none invariant for optional role_binder sidecar
+    if "role_binder_safetensors" in artifacts and artifacts["role_binder_safetensors"] is None:
+        raise ValueError(f"{V02_MANIFEST_FILENAME} forbids null artifacts.role_binder_safetensors")
+    if "role_binder" in manifest and manifest["role_binder"] is None:
+        raise ValueError(f"{V02_MANIFEST_FILENAME} forbids null 'role_binder' descriptor")
+
+    has_rb_art = "role_binder_safetensors" in artifacts
+    has_rb_desc = "role_binder" in manifest
+    rb_rel_declared: str | None = None
+    if has_rb_art:
+        rb_rel_declared = _validate_v02_manifest_relpath(
+            artifacts["role_binder_safetensors"],
+            label=f"{V02_MANIFEST_FILENAME}.artifacts.role_binder_safetensors",
+        )
+    has_rb_sha = isinstance(sha_map, dict) and (
+        V02_ROLE_BINDER_FILENAME in sha_map
+        or (rb_rel_declared is not None and rb_rel_declared in sha_map)
+    )
+    rb_disk_path = resolved_root / (rb_rel_declared or V02_ROLE_BINDER_FILENAME)
+    has_rb_disk = rb_disk_path.exists() or rb_disk_path.is_symlink() or (
+        (resolved_root / V02_ROLE_BINDER_FILENAME).exists()
+        or (resolved_root / V02_ROLE_BINDER_FILENAME).is_symlink()
+    )
+
+    rb_rel: str | None = None
+    if has_rb_art or has_rb_desc or has_rb_sha or has_rb_disk:
+        if not is_v2:
+            raise ValueError(
+                f"Role binder sidecar requires format_version={V02_EXPORT_FORMAT_VERSION_V2!r}, got {fmt_ver!r}."
+            )
+        if not (has_rb_art and has_rb_desc and has_rb_sha and has_rb_disk):
+            raise ValueError(
+                f"{V02_MANIFEST_FILENAME} partial role_binder declaration "
+                f"(artifact={has_rb_art}, descriptor={has_rb_desc}, sha256={has_rb_sha}, file={has_rb_disk}); "
+                "all four are required together or none."
+            )
+        assert rb_rel_declared is not None
+        if rb_rel_declared != V02_ROLE_BINDER_FILENAME:
+            raise ValueError(
+                f"Unexpected role_binder_safetensors filename {rb_rel_declared!r} "
+                f"(expected {V02_ROLE_BINDER_FILENAME!r})."
+            )
+        rb_rel = rb_rel_declared
+        assert isinstance(sha_map, dict)
+        if rb_rel not in sha_map or not isinstance(sha_map[rb_rel], str) or not hex64_re.match(sha_map[rb_rel]):
+            raise ValueError(f"Malformed or missing SHA-256 digest for {rb_rel!r}.")
+        expected_parent_sha = _compute_v02_parent_sha256(manifest)
+        validate_role_binder_descriptor(
+            manifest["role_binder"],
+            expected_parent_sha256=expected_parent_sha,
+            backbone_config=manifest.get("backbone_config"),
+        )
+
+    captured_bytes: dict[str, bytes] = {}
+    bb_cfg_rel = f"{bb_rel}/config.json"
+    bb_idx_rel = f"{bb_rel}/model.safetensors.index.json"
+    capture_rels: set[str] = {head_rel}
+    if rb_rel is not None:
+        capture_rels.add(rb_rel)
+        capture_rels.add(bb_cfg_rel)
+        capture_rels.add(bb_idx_rel)
+    if cal_rel is not None:
+        capture_rels.add(cal_rel)
+    if vcal_rel is not None:
+        capture_rels.add(vcal_rel)
+
+    # Full parent + artifact verification is MANDATORY whenever a role_binder sidecar is declared,
+    # even if verify_checksums=False!
+    eff_verify_checksums = bool(verify_checksums or (rb_rel is not None))
+    capture_full_parent_bb = bool(rb_rel is not None)
+
+    if eff_verify_checksums:
+        if not isinstance(sha_map, dict) or not sha_map:
+            raise ValueError(f"{V02_MANIFEST_FILENAME} missing non-empty 'sha256' checksum table.")
+        verified_rels: set[str] = set()
+        bb_prefix = f"{bb_rel}/"
+        for rel_path, expected_sha in sha_map.items():
+            canon_rel, fp = _resolve_v02_manifest_file(
+                resolved_root,
+                rel_path,
+                label=V02_MANIFEST_FILENAME,
+                allow_hf_blobs=allow_hf_blobs,
+            )
+            if not isinstance(expected_sha, str) or not hex64_re.match(expected_sha):
+                raise ValueError(f"Malformed SHA-256 digest for {canon_rel!r}: {expected_sha!r}")
+            should_cap = (canon_rel in capture_rels) or (
+                capture_full_parent_bb and canon_rel.startswith(bb_prefix)
+            )
+            if should_cap:
+                data = fp.read_bytes()
+                actual_sha = hashlib.sha256(data).hexdigest()
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"SHA-256 checksum mismatch for {canon_rel!r}: expected {expected_sha}, got {actual_sha}"
+                    )
+                captured_bytes[canon_rel] = data
+            else:
+                actual_sha = _sha256_file(fp)
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"SHA-256 checksum mismatch for {canon_rel!r}: expected {expected_sha}, got {actual_sha}"
+                    )
+            verified_rels.add(canon_rel)
+
+        if head_rel not in verified_rels:
+            raise ValueError(f"{V02_MANIFEST_FILENAME} omits mandatory head bundle {head_rel!r} from sha256.")
+        if bb_cfg_rel not in verified_rels:
+            raise ValueError(f"{V02_MANIFEST_FILENAME} omits mandatory backbone config {bb_cfg_rel!r} from sha256.")
+        bb_dir = resolved_root / bb_rel
+        disk_shards = sorted(
+            p.relative_to(resolved_root).as_posix()
+            for p in bb_dir.rglob("*.safetensors")
+            if p.is_file()
+        ) if bb_dir.is_dir() else []
+        if not disk_shards:
+            raise FileNotFoundError(f"Missing backbone safetensors shard(s) under {bb_dir}")
+        for sh_rel in disk_shards:
+            if sh_rel not in verified_rels:
+                raise ValueError(f"{V02_MANIFEST_FILENAME} omits backbone shard {sh_rel!r} from sha256.")
+        if capture_full_parent_bb and bb_dir.is_dir():
+            # Reject ANY unlisted extra file under backbone_dir (e.g., rogue tokenizer overrides)
+            disk_bb_files = sorted(
+                p.relative_to(resolved_root).as_posix()
+                for p in bb_dir.rglob("*")
+                if p.is_file() or p.is_symlink()
+            )
+            unlisted_bb = [r for r in disk_bb_files if r not in verified_rels]
+            if unlisted_bb:
+                raise ValueError(
+                    f"{V02_MANIFEST_FILENAME} rejects unlisted file(s) under {bb_rel!r} "
+                    f"for sidecar-enabled checkpoint: {unlisted_bb[:5]}"
+                )
+            tok_markers = (f"{bb_rel}/tokenizer_config.json", f"{bb_rel}/tokenizer.json", f"{bb_rel}/vocab.json")
+            if not any(tm in verified_rels for tm in tok_markers):
+                raise ValueError(
+                    f"{V02_MANIFEST_FILENAME} sidecar-enabled checkpoint requires verified local tokenizer "
+                    f"files under {bb_rel!r} (external tokenizer fallback is forbidden)."
+                )
+        if (resolved_root / bb_idx_rel).is_file():
+            if bb_idx_rel not in verified_rels:
+                raise ValueError(f"{V02_MANIFEST_FILENAME} omits {bb_idx_rel!r} from sha256.")
+            idx_raw = captured_bytes.get(bb_idx_rel) or (resolved_root / bb_idx_rel).read_bytes()
+            idx_obj = _loads_json_strict_no_dupes(idx_raw, label=bb_idx_rel)
+            wmap = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+            if not isinstance(wmap, dict) or not wmap:
+                raise ValueError(f"Invalid backbone safetensors index in {bb_idx_rel}")
+            for shard_name in sorted(set(wmap.values())):
+                shard_canon = _validate_v02_manifest_relpath(
+                    f"{bb_rel}/{shard_name}", label=f"{bb_idx_rel}.weight_map"
+                )
+                if shard_canon not in verified_rels:
+                    raise ValueError(f"{V02_MANIFEST_FILENAME} omits sharded backbone file {shard_canon!r}.")
+        if cal_rel is not None and cal_rel not in verified_rels:
+            raise ValueError(f"{V02_MANIFEST_FILENAME} omits declared signed_calibration {cal_rel!r} from sha256.")
+        if vcal_rel is not None and vcal_rel not in verified_rels:
+            raise ValueError(f"{V02_MANIFEST_FILENAME} omits declared verb_calibration {vcal_rel!r} from sha256.")
+        if lic_rel is not None and lic_rel not in verified_rels:
+            raise ValueError(f"{V02_MANIFEST_FILENAME} omits declared license {lic_rel!r} from sha256.")
+        if rb_rel is not None and rb_rel not in verified_rels:
+            raise ValueError(f"{V02_MANIFEST_FILENAME} omits declared role_binder {rb_rel!r} from sha256.")
+        declared_tok_sha = manifest.get("tokenizer_sha256")
+        if declared_tok_sha is not None:
+            tok_rel = f"{bb_rel}/tokenizer.json" if f"{bb_rel}/tokenizer.json" in verified_rels else None
+            if tok_rel is not None and declared_tok_sha != sha_map[tok_rel]:
+                raise ValueError(
+                    f"Manifest tokenizer_sha256 mismatch for {tok_rel!r}: {declared_tok_sha} != {sha_map[tok_rel]}"
+                )
+    else:
+        # Sidecar is absent here; still fail-closed on declared v2 calibration hashes!
+        mandatory_verify_rels: list[str] = []
+        if is_v2 and cal_rel is not None:
+            mandatory_verify_rels.append(cal_rel)
+        if is_v2 and vcal_rel is not None:
+            mandatory_verify_rels.append(vcal_rel)
+        if mandatory_verify_rels:
+            if not isinstance(sha_map, dict) or not sha_map:
+                raise ValueError(f"{V02_MANIFEST_FILENAME} missing non-empty 'sha256' checksum table.")
+            for m_rel in mandatory_verify_rels:
+                if m_rel not in sha_map:
+                    raise ValueError(f"{V02_MANIFEST_FILENAME} omits declared {m_rel!r} from sha256.")
+                exp_sha = sha_map[m_rel]
+                if not isinstance(exp_sha, str) or not hex64_re.match(exp_sha):
+                    raise ValueError(f"Malformed SHA-256 digest for {m_rel!r}: {exp_sha!r}")
+                canon_m, fp_m = _resolve_v02_manifest_file(
+                    resolved_root,
+                    m_rel,
+                    label=V02_MANIFEST_FILENAME,
+                    allow_hf_blobs=allow_hf_blobs,
+                )
+                raw_m = fp_m.read_bytes()
+                act_sha = hashlib.sha256(raw_m).hexdigest()
+                if act_sha != exp_sha:
+                    raise ValueError(
+                        f"SHA-256 checksum mismatch for {canon_m!r}: expected {exp_sha}, got {act_sha}"
+                    )
+                captured_bytes[canon_m] = raw_m
+        if is_v2 and lic_rel is not None:
+            if not isinstance(sha_map, dict) or lic_rel not in sha_map:
+                raise ValueError(f"{V02_MANIFEST_FILENAME} omits declared license {lic_rel!r} from sha256.")
+
+    # Verify sidecar safetensors header metadata against manifest descriptor spec_sha256
+    if rb_rel is not None:
+        rb_raw = captured_bytes.get(rb_rel)
+        if rb_raw is None:
+            raise ValueError(f"Missing verified role_binder sidecar bytes for {rb_rel!r}.")
+        st_meta = extract_safetensors_metadata_from_bytes(rb_raw)
+        expected_meta_keys = {"format", "schema", "spec_sha256"}
+        if set(st_meta.keys()) != expected_meta_keys:
+            raise ValueError(
+                f"Invalid safetensors metadata keys in {rb_rel!r}: got {sorted(st_meta.keys())}, "
+                f"expected {sorted(expected_meta_keys)}"
+            )
+        if st_meta.get("format") != "pt" or st_meta.get("schema") != str(ROLE_BINDER_SCHEMA_VERSION):
+            raise ValueError(
+                f"Invalid safetensors metadata header in {rb_rel!r}: "
+                f"format={st_meta.get('format')!r}, schema={st_meta.get('schema')!r}"
+            )
+        expected_spec_sha = compute_role_binder_spec_sha256(manifest["role_binder"])
+        if st_meta.get("spec_sha256") != expected_spec_sha:
+            raise ValueError(
+                f"Role binder spec_sha256 mismatch in {rb_rel!r}: "
+                f"header={st_meta.get('spec_sha256')!r} != manifest={expected_spec_sha!r}"
+            )
+
+    if _stat_dir_inode(resolved_root) != root_inode:
+        raise RuntimeError(
+            f"Pinned checkpoint directory inode changed concurrently during manifest verification: {resolved_root}"
+        )
+    return manifest, captured_bytes, resolved_root
+
+
+def _validate_v02_export_manifest(
+    ckpt: Path,
+    *,
+    verify_checksums: bool,
+    allow_hf_blobs: bool = False,
+) -> dict[str, Any]:
+    manifest, _, _ = _validate_and_capture_v02_export_manifest(
+        ckpt,
+        verify_checksums=verify_checksums,
+        allow_hf_blobs=allow_hf_blobs,
+    )
+    return manifest
 
 
 class Weave:
@@ -907,8 +1781,26 @@ class Weave:
         self.pool_token_id = detect_pool_token_id(tokenizer)
         self.max_item_tokens = int(max_item_tokens)
         self.max_header_tokens = int(max_header_tokens)
-        self.signed_calibration: dict[str, dict[str, float]] | None = None
-        self.verb_calibration: dict[str, dict[str, float]] | None = None
+        self.signed_calibration: dict[str, Any] | None = None
+        self.verb_calibration: dict[str, dict[str, Any]] | None = None
+        self._v02_runtime: WeaveV02Runtime | None = None
+        self._v02_manifest: dict[str, Any] | None = None
+        self._v02_eval_pair_recycles: int = 1
+        self._role_binder_mode: str = "off"
+        self._role_binder_policy: dict[str, Any] | None = None
+        self._last_role_binder_bypass_reason: str | None = None
+
+    @property
+    def is_v02(self) -> bool:
+        return self._v02_runtime is not None
+
+    @property
+    def has_role_binder(self) -> bool:
+        return bool(self._v02_runtime is not None and self._v02_runtime.role_binder is not None)
+
+    @property
+    def role_binder_mode(self) -> str:
+        return str(self._role_binder_mode)
 
     @property
     def immutable_header(self) -> bool:
@@ -925,7 +1817,31 @@ class Weave:
             return logit
         t = float(cfg.get("temp", 1.0))
         b = float(cfg.get("bias", 0.0))
+        if not math.isfinite(t) or t <= 0.0:
+            raise ValueError(f"Invalid verb_calibration {verb_key}.temp={t!r} (must be finite and > 0).")
+        if not math.isfinite(b):
+            raise ValueError(f"Invalid verb_calibration {verb_key}.bias={b!r} (must be finite).")
         return logit / t + b
+
+    def _resolve_signed_cal_params(self, *, is_n2: bool = False) -> tuple[float, float, float, float]:
+        if self.signed_calibration:
+            return _extract_signed_cal_params(self.signed_calibration, is_n2=is_n2)
+        if self.verb_calibration:
+            sub = self.verb_calibration.get("stance") or self.verb_calibration.get("signed_edge")
+            if isinstance(sub, Mapping) and len(sub) > 0:
+                if any(k in sub for k in ("n2", "graph", "holistic", "default")) or any(
+                    k in sub for k in _SIGNED_CAL_FLAT_KEYS
+                ):
+                    return _extract_signed_cal_params(sub, is_n2=is_n2)
+                if "temp" in sub or "bias" in sub:
+                    t = float(sub.get("temp", 1.0))
+                    b = float(sub.get("bias", 0.0))
+                    if not math.isfinite(t) or t <= 0.0:
+                        raise ValueError(f"Invalid stance calibration temp={t!r} (must be finite and > 0).")
+                    if not math.isfinite(b):
+                        raise ValueError(f"Invalid stance calibration bias={b!r} (must be finite).")
+                    return 1.0 / t, b, 1.0 / t, 0.0
+        return 1.0, 0.0, 1.0, 0.0
 
     @classmethod
     def from_pretrained(
@@ -934,23 +1850,63 @@ class Weave:
         *,
         base_model_id: str | None = None,
         device: torch.device | str | None = None,
-        dtype: torch.dtype = torch.bfloat16,
+        dtype: torch.dtype | str = torch.bfloat16,
         max_item_tokens: int = 2048,
         max_header_tokens: int = 512,
         immutable_header: bool | None = None,
         local_files_only: bool = False,
         attention_backend: str = "auto",
+        verify_checksums: bool = True,
+        role_binder: str = "auto",
+        role_binder_mode: str | None = None,
     ) -> "Weave":
-        """Load a validated Weave checkpoint from a local folder or HuggingFace Hub repo ID.
+        """Load a validated Weave v0.1 or v0.2 checkpoint from a local folder or HuggingFace Hub repo ID.
 
         Keeps the Qwen3 backbone in `dtype` (BF16 on CUDA/MPS, FP32 on CPU) while preserving FP32
-        precision on relational heads, cross-attention gates, and LoRA weights.
+        precision on relational heads, buffers, cross-attention gates, and adapters.
         """
+        if isinstance(dtype, str):
+            _dtype_aliases = {
+                "bf16": torch.bfloat16,
+                "bfloat16": torch.bfloat16,
+                "fp16": torch.float16,
+                "float16": torch.float16,
+                "fp32": torch.float32,
+                "float32": torch.float32,
+            }
+            _dt_key = dtype.strip().lower()
+            if _dt_key not in _dtype_aliases:
+                raise ValueError(f"Unsupported dtype={dtype!r}; expected a torch.dtype or one of {sorted(_dtype_aliases)}.")
+            dtype = _dtype_aliases[_dt_key]
+        eff_rb_req = _resolve_role_binder_load_mode(role_binder, role_binder_mode)
         ckpt = Path(ckpt_dir)
+        from_hf_snapshot = False
         if not ckpt.exists():
             from huggingface_hub import snapshot_download
 
             ckpt = Path(snapshot_download(repo_id=str(ckpt_dir), local_files_only=local_files_only))
+            from_hf_snapshot = True
+
+        if (ckpt / V02_MANIFEST_FILENAME).is_file():
+            return cls._from_pretrained_v02(
+                ckpt,
+                base_model_id=base_model_id,
+                device=device,
+                dtype=dtype,
+                max_item_tokens=max_item_tokens,
+                max_header_tokens=max_header_tokens,
+                immutable_header=immutable_header,
+                local_files_only=local_files_only,
+                attention_backend=attention_backend,
+                verify_checksums=verify_checksums,
+                from_hf_snapshot=from_hf_snapshot,
+                role_binder=eff_rb_req,
+            )
+
+        if eff_rb_req in ("required", "calibrated"):
+            raise FileNotFoundError(
+                f"role_binder={eff_rb_req!r} requested, but checkpoint {ckpt} has no v0.2 manifest or role binder sidecar."
+            )
 
         meta_path = ckpt / "meta.json"
         head_path = ckpt / "weave_head.safetensors"
@@ -1120,10 +2076,290 @@ class Weave:
         if vcal_path.exists():
             try:
                 vc = json.loads(vcal_path.read_text(encoding="utf-8"))
-                if isinstance(vc, dict):
-                    eng.verb_calibration = vc
+                eng.verb_calibration = _validate_verb_calibration(vc)
+            except ValueError:
+                raise
             except Exception as exc:
                 raise RuntimeError(f"Failed to parse {vcal_path}: {exc}") from exc
+        return eng
+
+    @classmethod
+    def _from_pretrained_v02(
+        cls,
+        ckpt: Path,
+        *,
+        base_model_id: str | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.bfloat16,
+        max_item_tokens: int = 2048,
+        max_header_tokens: int = 512,
+        immutable_header: bool | None = None,
+        local_files_only: bool = False,
+        attention_backend: str = "auto",
+        verify_checksums: bool = True,
+        from_hf_snapshot: bool = False,
+        role_binder: str = "auto",
+    ) -> "Weave":
+        eff_rb_req = _resolve_role_binder_load_mode(role_binder)
+        manifest, captured_bytes, pinned_root = _validate_and_capture_v02_export_manifest(
+            ckpt,
+            verify_checksums=verify_checksums,
+            allow_hf_blobs=from_hf_snapshot,
+        )
+        pinned_root_inode = _stat_dir_inode(pinned_root)
+        is_v2 = manifest.get("format_version") == V02_EXPORT_FORMAT_VERSION_V2
+        artifacts = manifest["artifacts"]
+        bb_rel = _validate_v02_manifest_relpath(
+            artifacts.get("backbone_dir") or "backbone",
+            label=f"{V02_MANIFEST_FILENAME}.artifacts.backbone_dir",
+        )
+        head_rel = _validate_v02_manifest_relpath(
+            artifacts.get("head_safetensors") or V02_HEAD_BUNDLE_FILENAME,
+            label=f"{V02_MANIFEST_FILENAME}.artifacts.head_safetensors",
+        )
+        bb_dir = pinned_root / bb_rel
+        head_path = pinned_root / head_rel
+        if not (bb_dir / "config.json").is_file():
+            raise FileNotFoundError(f"Incomplete Weave v0.2 checkpoint {pinned_root}: missing {bb_rel}/config.json")
+        if not head_path.is_file():
+            raise FileNotFoundError(f"Incomplete Weave v0.2 checkpoint {pinned_root}: missing {head_rel}")
+
+        # Validate & construct optional CPU role binder handle BEFORE allocating GPU backbone weights
+        rb_handle: _RoleBinderHandle | None = None
+        rb_active_mode = "off"
+        rb_policy: dict[str, Any] | None = None
+        if "role_binder" in manifest:
+            rb_desc = manifest["role_binder"]
+            rb_rel = artifacts["role_binder_safetensors"]
+            rb_cfg, rb_pol = validate_role_binder_descriptor(
+                rb_desc,
+                expected_parent_sha256=_compute_v02_parent_sha256(manifest),
+                backbone_config=manifest.get("backbone_config"),
+            )
+            if eff_rb_req != "off":
+                if base_model_id is not None:
+                    raise ValueError(
+                        "Cannot override base_model_id when a parent-bound edge role binder sidecar is active; "
+                        "pass role_binder_mode='off' to disable the sidecar."
+                    )
+                rb_raw = captured_bytes.get(rb_rel)
+                if rb_raw is None:
+                    raise FileNotFoundError(f"Verified role binder bytes missing for {rb_rel!r}")
+                rb_handle = _RoleBinderHandle.from_safetensors_bytes(
+                    rb_raw,
+                    rb_cfg,
+                    gate_threshold=rb_pol["gate_threshold"],
+                    require_positive_scale=False,
+                )
+                if rb_handle.num_tensors != int(rb_desc["num_tensors"]) or rb_handle.num_elements != int(
+                    rb_desc["num_elements"]
+                ):
+                    raise ValueError(
+                        f"Role binder sidecar tensor count mismatch: got ({rb_handle.num_tensors}, "
+                        f"{rb_handle.num_elements}), manifest declared ({rb_desc['num_tensors']}, "
+                        f"{rb_desc['num_elements']})."
+                    )
+                rb_active_mode = "calibrated"
+                rb_policy = rb_pol
+        elif eff_rb_req in ("required", "calibrated"):
+            raise FileNotFoundError(
+                f"role_binder={eff_rb_req!r} requested, but checkpoint {ckpt} does not declare a role binder sidecar."
+            )
+
+        cal_rel = artifacts.get("signed_calibration")
+        cal_data: dict[str, Any] | None = None
+        if cal_rel is not None:
+            cal_canon = _validate_v02_manifest_relpath(
+                cal_rel, label=f"{V02_MANIFEST_FILENAME}.artifacts.signed_calibration"
+            )
+            if cal_canon in captured_bytes:
+                cal_raw = _loads_json_strict_no_dupes(captured_bytes[cal_canon], label=cal_canon)
+            else:
+                cal_path = pinned_root / cal_canon
+                if not cal_path.is_file():
+                    raise FileNotFoundError(f"Declared signed_calibration missing in {pinned_root}: {cal_canon}")
+                cal_raw = _loads_json_strict_no_dupes(cal_path.read_bytes(), label=cal_canon)
+            cal_data = _validate_calibration(cal_raw)
+        elif not is_v2:
+            legacy_cal = pinned_root / "signed_calibration.json"
+            if legacy_cal.is_file():
+                cal_data = _validate_calibration(json.loads(legacy_cal.read_text(encoding="utf-8")))
+
+        vcal_rel = artifacts.get("verb_calibration")
+        vcal_data: dict[str, dict[str, Any]] | None = None
+        if vcal_rel is not None:
+            vcal_canon = _validate_v02_manifest_relpath(
+                vcal_rel, label=f"{V02_MANIFEST_FILENAME}.artifacts.verb_calibration"
+            )
+            if vcal_canon in captured_bytes:
+                vcal_raw = _loads_json_strict_no_dupes(captured_bytes[vcal_canon], label=vcal_canon)
+            else:
+                vcal_path = pinned_root / vcal_canon
+                if not vcal_path.is_file():
+                    raise FileNotFoundError(f"Declared verb_calibration missing in {pinned_root}: {vcal_canon}")
+                vcal_raw = _loads_json_strict_no_dupes(vcal_path.read_bytes(), label=vcal_canon)
+            vcal_data = _validate_verb_calibration(vcal_raw)
+        elif not is_v2:
+            legacy_vcal = pinned_root / "verb_calibration.json"
+            if legacy_vcal.exists():
+                try:
+                    vc = json.loads(legacy_vcal.read_text(encoding="utf-8"))
+                    vcal_data = _validate_verb_calibration(vc)
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    raise RuntimeError(f"Failed to parse {legacy_vcal}: {exc}") from exc
+
+        dev = torch.device(device) if device is not None else _default_device()
+        if dev.type == "cpu" and dtype == torch.bfloat16:
+            dtype = torch.float32
+
+        has_declared_sidecar = "role_binder" in manifest
+        if has_declared_sidecar and base_model_id is None:
+            # Materialize verified tokenizer bytes into an isolated temp dir & load backbone
+            # strictly from verified in-memory shard bytes so in-place post-hash mutations are impossible!
+            bb_prefix = f"{bb_rel}/"
+            with tempfile.TemporaryDirectory(prefix="weave_v02_tok_") as tmp_tok_dir:
+                tmp_tok_root = Path(tmp_tok_dir)
+                wrote_tok = False
+                for rel_k, raw_b in list(captured_bytes.items()):
+                    if not rel_k.startswith(bb_prefix) or rel_k.endswith(".safetensors"):
+                        continue
+                    sub_rel = rel_k[len(bb_prefix) :]
+                    dst_p = tmp_tok_root / sub_rel
+                    dst_p.parent.mkdir(parents=True, exist_ok=True)
+                    dst_p.write_bytes(raw_b)
+                    wrote_tok = True
+                if not wrote_tok:
+                    raise FileNotFoundError(
+                        f"Missing verified tokenizer files under {bb_rel!r} for sidecar-enabled checkpoint."
+                    )
+                tokenizer = AutoTokenizer.from_pretrained(tmp_tok_root, local_files_only=True)
+            base = _load_v02_backbone_from_verified_bytes(
+                bb_rel=bb_rel,
+                verified_bytes=captured_bytes,
+                dtype=dtype,
+            )
+        else:
+            backbone_source: str | Path = base_model_id if base_model_id is not None else bb_dir
+            tok_has_local = bb_dir.is_dir() and any(
+                (bb_dir / fn).is_file()
+                for fn in ("tokenizer_config.json", "tokenizer.json", "vocab.json")
+            )
+            tokenizer_source: str | Path = (
+                base_model_id
+                if base_model_id is not None
+                else (bb_dir if tok_has_local else "Qwen/Qwen3-Embedding-8B")
+            )
+            tok_local_only = bool(local_files_only or (base_model_id is None and tok_has_local))
+            bb_local_only = bool(local_files_only or (base_model_id is None and bb_dir.is_dir()))
+            tokenizer = AutoTokenizer.from_pretrained(tokenizer_source, local_files_only=tok_local_only)
+            base = AutoModel.from_pretrained(backbone_source, dtype=dtype, local_files_only=bb_local_only)
+        if _stat_dir_inode(pinned_root) != pinned_root_inode:
+            raise RuntimeError(
+                f"Pinned checkpoint directory inode changed concurrently during backbone load: {pinned_root}"
+            )
+
+        wcfg_raw = dict(manifest.get("weave_config") or {})
+        cfg_kwargs = {k: v for k, v in wcfg_raw.items() if k in WeaveConfig.__dataclass_fields__}
+        cfg_kwargs.setdefault("hidden_size", int(base.config.hidden_size))
+        cfg_kwargs["dropout"] = 0.0
+        cfg = WeaveConfig(**cfg_kwargs)
+        model = WeaveModel(base, cfg, patch_backbone=True)
+
+        if head_rel in captured_bytes:
+            raw_head_state = safetensors_load_bytes(captured_bytes[head_rel])
+        else:
+            raw_head_state = safetensors_load(str(head_path))
+        head_state: dict[str, torch.Tensor] = {}
+        for raw_k, raw_v in raw_head_state.items():
+            nk = normalize_v02_head_key(raw_k)
+            if nk in head_state:
+                raise RuntimeError("Duplicate normalized parameter key in v0.2 head bundle.")
+            head_state[nk] = raw_v
+
+        arch_flags = resolve_v02_architecture_flags(manifest.get("architecture_flags"), set(head_state.keys()))
+        v02_runtime = attach_v02_modules(
+            model,
+            arch_flags,
+            role_binder=rb_handle,
+            role_binder_policy=rb_policy,
+        )
+
+        own_tensors: dict[str, torch.Tensor] = {}
+        for pname, p in model.named_parameters():
+            own_tensors[pname] = p
+        for bname, buf in model.named_buffers():
+            own_tensors[bname] = buf
+
+        expected_head = {
+            name
+            for name in own_tensors
+            if (not name.startswith("backbone.") or is_custom_weave_backbone_param(name))
+        }
+        missing_head = sorted(expected_head - set(head_state.keys()))
+        unexpected_head = sorted(set(head_state.keys()) - expected_head)
+        if missing_head or unexpected_head:
+            raise RuntimeError(
+                f"v0.2 head checkpoint inventory mismatch: "
+                f"missing={len(missing_head)}, unexpected={len(unexpected_head)}"
+            )
+        for k, v in head_state.items():
+            dst = own_tensors[k]
+            if dst.shape != v.shape:
+                raise RuntimeError(
+                    f"v0.2 head shape mismatch: checkpoint {tuple(v.shape)} != model {tuple(dst.shape)}"
+                )
+        with torch.no_grad():
+            for k, v in head_state.items():
+                dst = own_tensors[k]
+                dst.copy_(v.to(dtype=dst.dtype))
+
+        model.to(dev)
+        for name, p in model.named_parameters():
+            if p.is_floating_point() and (not name.startswith("backbone.") or is_custom_weave_backbone_param(name)):
+                p.data = p.data.float()
+        for name, buf in model.named_buffers():
+            if buf.is_floating_point() and not name.startswith("backbone."):
+                buf.data = buf.data.float()
+        model.eval()
+
+        backend = attention_backend
+        if backend == "auto":
+            if dev.type == "cuda":
+                if not model.set_flex_attention(True, min_seq_len=512):
+                    model.set_attention_backend("fast_dense", fp32_cross=False)
+            elif dev.type == "mps":
+                model.set_flex_attention(False)
+                model.set_attention_backend("fast_dense", fp32_cross=False)
+        elif backend == "flex":
+            model.set_flex_attention(True, min_seq_len=512, strict=True)
+        elif backend == "fast_dense":
+            model.set_flex_attention(False)
+            model.set_attention_backend("fast_dense", fp32_cross=False)
+        elif backend == "reference":
+            model.set_flex_attention(False)
+            model.set_attention_backend("reference", fp32_cross=False)
+        else:
+            raise ValueError(
+                f"Unknown attention_backend {backend!r}; expected 'auto', 'flex', 'fast_dense', or 'reference'."
+            )
+
+        eng = cls(
+            model=model,
+            tokenizer=tokenizer,
+            device=dev,
+            max_item_tokens=max_item_tokens,
+            max_header_tokens=max_header_tokens,
+            immutable_header=immutable_header,
+        )
+        eng._v02_runtime = v02_runtime
+        eng._v02_manifest = manifest
+        eng._v02_eval_pair_recycles = int(arch_flags["pair_recycles"]) if arch_flags["use_refinement"] else 1
+        eng._role_binder_mode = rb_active_mode
+        eng._role_binder_policy = rb_policy
+        eng.signed_calibration = cal_data
+        eng.verb_calibration = vcal_data
         return eng
 
     def _item_token_lengths(self, items: list[str], mode: str, criterion: str) -> tuple[int, list[int], int]:
@@ -1328,16 +2564,23 @@ class Weave:
         embs: list[np.ndarray] = []
         for s in range(0, len(texts), batch_size):
             chunk = [prefix + t for t in texts[s : s + batch_size]] if prefix else texts[s : s + batch_size]
-            enc = self.tokenizer(
-                chunk,
-                padding=True,
-                truncation=True,
-                max_length=min(512, self.max_item_tokens),
-                return_tensors="pt",
-            )
+            with preserve_backend_tokenizer_state(self.tokenizer):
+                enc = self.tokenizer(
+                    chunk,
+                    padding=True,
+                    truncation=True,
+                    max_length=min(512, self.max_item_tokens),
+                    return_tensors="pt",
+                )
             input_ids = enc["input_ids"].to(self.device)
             attn_mask = enc["attention_mask"].to(self.device)
-            vec = self.model.encode_for_blocking(input_ids, attn_mask)
+            lock_ctx = (
+                self._v02_runtime._forward_lock
+                if self._v02_runtime is not None
+                else contextlib.nullcontext()
+            )
+            with lock_ctx:
+                vec = self.model.encode_for_blocking(input_ids, attn_mask)
             embs.append(vec.float().cpu().numpy())
         return np.concatenate(embs, axis=0)
 
@@ -1446,12 +2689,21 @@ class Weave:
         steps: int,
         enable_latent_loop: bool,
         enable_matrix_recycle: bool,
+        pair_recycles: int | None = None,
     ) -> tuple[dict[str, Any], int]:
+        if self._v02_runtime is None:
+            return self._run_packed_batch(
+                [block],
+                steps=steps,
+                enable_latent_loop=enable_latent_loop,
+                enable_matrix_recycle=enable_matrix_recycle,
+            )
         return self._run_packed_batch(
             [block],
             steps=steps,
             enable_latent_loop=enable_latent_loop,
             enable_matrix_recycle=enable_matrix_recycle,
+            pair_recycles=pair_recycles,
         )
 
     @torch.no_grad()
@@ -1462,10 +2714,64 @@ class Weave:
         steps: int,
         enable_latent_loop: bool,
         enable_matrix_recycle: bool,
+        pair_recycles: int | None = None,
     ) -> tuple[dict[str, Any], int]:
+        if self._v02_runtime is None:
+            packed = pack_relational_blocks(
+                self.tokenizer,
+                blocks,
+                max_header_tokens=getattr(self, "max_header_tokens", 512),
+                max_item_tokens=self.max_item_tokens,
+                pool_token_id=self.pool_token_id,
+            ).to(self.device)
+            if getattr(self.model, "_use_flex_attention", False) and self.device.type == "cuda":
+                pad_id = getattr(self.tokenizer, "pad_token_id", None)
+                if pad_id is None:
+                    pad_id = self.pool_token_id if self.pool_token_id is not None else 0
+                packed = _pad_batch_for_flex(packed, int(pad_id))
+            out = self.model(
+                packed,
+                loop_steps=int(steps),
+                enable_latent_loop=enable_latent_loop,
+                enable_matrix_recycle=enable_matrix_recycle,
+            )
+            return out, int(packed.n_truncated_items)
+
+        tctx = _WEAVE_V02_RUN_CTX.get()
+        ctx_is_dag = bool(tctx.get("is_dag", False)) if tctx else False
+        raw_logits_for_tiling = bool(tctx.get("raw_edge_logits_for_tiling", False)) if tctx else False
+        eff_steps = int(tctx["k_steps"]) if (tctx and tctx.get("k_steps") is not None) else int(steps)
+        requested_pair_recycles = (
+            pair_recycles
+            if pair_recycles is not None
+            else (tctx.get("pair_recycles") if tctx else None)
+        )
+
+        eff_blocks: list[dict[str, Any]] = []
+        dag_bools: list[bool] = []
+        for blk in blocks:
+            if "is_dag" in blk:
+                blk_dag = verify_and_normalize_dag_flag(blk)
+                eff_blocks.append(blk)
+            elif str(blk.get("mode", "")) == "edge" and ctx_is_dag:
+                blk_dag = True
+                eff_blocks.append({**blk, "is_dag": True})
+            else:
+                blk_dag = False
+                eff_blocks.append(blk)
+            dag_bools.append(blk_dag)
+
+        eff_blocks, n_ev_compressed = apply_evidence_preservation_to_blocks(
+            eff_blocks,
+            self.tokenizer,
+            self.max_item_tokens,
+            prefix_tokens=24,
+            separator=" ... ",
+            enabled=True,
+        )
         packed = pack_relational_blocks(
             self.tokenizer,
-            blocks,
+            eff_blocks,
             max_header_tokens=getattr(self, "max_header_tokens", 512),
             max_item_tokens=self.max_item_tokens,
             pool_token_id=self.pool_token_id,
@@ -1475,13 +2781,138 @@ class Weave:
             if pad_id is None:
                 pad_id = self.pool_token_id if self.pool_token_id is not None else 0
             packed = _pad_batch_for_flex(packed, int(pad_id))
-        out = self.model(
-            packed,
-            loop_steps=int(steps),
-            enable_latent_loop=enable_latent_loop,
-            enable_matrix_recycle=enable_matrix_recycle,
+
+        is_dag_flags = torch.tensor(dag_bools, dtype=torch.bool, device=self.device)
+        eff_k = max(1, int(eff_steps))
+        effective_pair_recycles = (
+            max(1, min(8, int(requested_pair_recycles if requested_pair_recycles is not None else self._v02_eval_pair_recycles)))
+            if self._v02_runtime.use_refinement
+            else 1
         )
-        return out, int(packed.n_truncated_items)
+        raw_modes = {
+            ("signed_edge" if str(blk.get("mode", "")).strip() == "stance" else str(blk.get("mode", "")).strip())
+            for blk in eff_blocks
+        }
+        active_verb: str | None = None
+        if len(raw_modes) == 1:
+            sole_mode = next(iter(raw_modes))
+            if sole_mode in ("same", "link", "order", "edge", "signed_edge"):
+                active_verb = sole_mode
+
+        ctx_rb_elig = bool(tctx.get("role_binding_eligible", False)) if tctx else False
+        use_rb_for_batch = False
+        if (
+            ctx_rb_elig
+            and self.has_role_binder
+            and self._role_binder_mode == "calibrated"
+            and active_verb == "edge"
+            and eff_k == 1
+        ):
+            if int(n_ev_compressed) > 0 or int(packed.n_truncated_items) > 0 or int(packed.n_truncated_headers) > 0:
+                self._last_role_binder_bypass_reason = "truncated_or_compressed"
+            else:
+                pol_max_tok = (
+                    int(self._role_binder_policy["max_item_tokens"])
+                    if isinstance(self._role_binder_policy, Mapping)
+                    and self._role_binder_policy.get("max_item_tokens") is not None
+                    else None
+                )
+                if pol_max_tok is None:
+                    use_rb_for_batch = True
+                else:
+                    seg_cpu = packed.segment_ids.detach().cpu()
+                    imask_cpu = packed.item_mask.detach().cpu()
+                    within_cap = True
+                    for b_i in range(int(seg_cpu.shape[0])):
+                        sb = seg_cpu[b_i]
+                        for it_i in range(int(imask_cpu.shape[1])):
+                            if bool(imask_cpu[b_i, it_i].item()):
+                                # Subtract 1 for the trailing pool token so exact-cap items are eligible
+                                content_len = max(0, int((sb == (it_i + 1)).sum().item()) - 1)
+                                if content_len > pol_max_tok:
+                                    within_cap = False
+                                    break
+                        if not within_cap:
+                            break
+                    if within_cap:
+                        use_rb_for_batch = True
+                    else:
+                        self._last_role_binder_bypass_reason = "item_exceeds_policy_token_cap"
+
+        res = self._v02_runtime.forward_packed_v02(
+            packed,
+            is_dag_flags=is_dag_flags,
+            k_bb=eff_k,
+            k_pf=1,
+            enable_latent_loop=bool(enable_latent_loop or (eff_k > 1)),
+            enable_matrix_recycle=bool(
+                enable_matrix_recycle or self._v02_runtime.use_refinement or (eff_k > 1)
+            ),
+            pair_recycles=effective_pair_recycles,
+            active_verb=active_verb,
+            compute_cross_verb_heads=False,
+            role_binding=use_rb_for_batch,
+            role_binder_mode=self._role_binder_mode,
+            role_binder_strict_finite=True,
+        )
+        out = res["final_out"]
+        raw_edge_z = out["edge_z_cal"] if out.get("edge_z_cal") is not None else out.get("edge_logits")
+        if raw_edge_z is not None:
+            edge_dev = raw_edge_z.device
+            on_mps = edge_dev.type == "mps"
+            z_src = raw_edge_z.cpu() if on_mps else raw_edge_z
+            dag_flags_work = is_dag_flags.cpu() if on_mps else is_dag_flags
+            z_f = z_src.to(torch.float64)
+            z_t = z_f.transpose(-1, -2)
+            p_edge_64 = compute_deployed_edge_probs(z_f, dag_flags_work)
+            out_dt = raw_edge_z.dtype if raw_edge_z.is_floating_point() else torch.float32
+            p_edge_out = p_edge_64.to(dtype=out_dt)
+            half_out = torch.tensor(0.5, dtype=out_dt, device=z_f.device)
+            zero_out = torch.tensor(0.0, dtype=out_dt, device=z_f.device)
+            one_out = torch.tensor(1.0, dtype=out_dt, device=z_f.device)
+            sub_half_out = torch.nextafter(half_out, zero_out)
+            sup_half_out = torch.nextafter(half_out, one_out)
+            dag_mask = dag_flags_work.to(device=z_f.device, dtype=torch.bool).view(-1, 1, 1)
+            both_fin = torch.isfinite(z_f) & torch.isfinite(z_t)
+            win_dag_64 = (z_f > z_t) & (p_edge_64 > 0.5)
+            p_dag_preserved = torch.where(
+                both_fin & (~win_dag_64) & (p_edge_out >= half_out),
+                sub_half_out,
+                torch.where(
+                    both_fin & win_dag_64 & (p_edge_out <= half_out),
+                    sup_half_out,
+                    p_edge_out,
+                ),
+            )
+            fin_z = torch.isfinite(z_f)
+            win_sig_64 = p_edge_64 > 0.5
+            p_sig_preserved = torch.where(
+                fin_z & (~win_sig_64) & (p_edge_out >= half_out),
+                sub_half_out,
+                torch.where(
+                    fin_z & win_sig_64 & (p_edge_out <= half_out),
+                    sup_half_out,
+                    p_edge_out,
+                ),
+            )
+            p_preserved = torch.where(dag_mask, p_dag_preserved, p_sig_preserved)
+            out["edge_probs"] = p_preserved.to(device=edge_dev) if on_mps else p_preserved
+            out["edge_probs_fp64"] = p_edge_64
+            if raw_logits_for_tiling:
+                out["edge_logits"] = raw_edge_z
+                out["edge_logits_fp64"] = z_f
+            elif bool(dag_flags_work.any().item()):
+                ell_dag = z_f - torch.nn.functional.softplus(z_t)
+                neg_eps = torch.tensor(float(np.nextafter(0.0, -1.0)), dtype=torch.float64, device=z_f.device)
+                ell_dag = torch.where(both_fin & (z_f <= z_t), torch.minimum(ell_dag, neg_eps), ell_dag)
+                ell_full64 = torch.where(dag_mask, ell_dag, z_f)
+                out["edge_logits_fp64"] = ell_full64
+                ell_out = ell_full64.to(dtype=raw_edge_z.dtype)
+                out["edge_logits"] = ell_out.to(device=edge_dev) if on_mps else ell_out
+            else:
+                out["edge_logits"] = raw_edge_z
+                out["edge_logits_fp64"] = z_f
+        return out, int(packed.n_truncated_items) + int(n_ev_compressed)
 
     def _apply_signed_calibration(
         self,
@@ -1492,11 +2923,12 @@ class Weave:
     ) -> np.ndarray:
         pl = pres_logits.astype(np.float64)
         sl = sign_logits.astype(np.float64)
-        if calibrated and self.signed_calibration:
-            bucket = "n2" if n == 2 else "graph"
-            cfg = self.signed_calibration.get(bucket) or self.signed_calibration.get("graph") or {}
-            pl = pl / float(cfg.get("pres_temp", 1.0)) + float(cfg.get("pres_bias", 0.0))
-            sl = sl / float(cfg.get("sign_temp", 1.0)) + float(cfg.get("sign_bias", 0.0))
+        if calibrated:
+            p_scale, p_bias, s_scale, s_bias = self._resolve_signed_cal_params(is_n2=(n == 2))
+            if p_scale != 1.0 or p_bias != 0.0:
+                pl = pl * p_scale + p_bias
+            if s_scale != 1.0 or s_bias != 0.0:
+                sl = sl * s_scale + s_bias
         p_edge = 1.0 / (1.0 + np.exp(-np.clip(pl, -30.0, 30.0)))
         p_pos = 1.0 / (1.0 + np.exp(-np.clip(sl, -30.0, 30.0)))
         out = np.empty((n, n, 3), dtype=np.float32)
@@ -1524,8 +2956,14 @@ class Weave:
         mode: str,
         strategy: str,
         refine_fn: Callable[[list[tuple[int, int, int]]], Relation] | None,
+        is_equivalence: bool | None = None,
     ) -> Relation:
         n = len(items)
+        if is_equivalence is None:
+            eff_is_equiv = (not _is_non_equivalence_same_criterion(crit)) if self.is_v02 else True
+        else:
+            eff_is_equiv = bool(verify_and_normalize_dag_flag({"is_dag": is_equivalence}))
+
         scores = dict(pair_scores)
         forced: set[tuple[int, int]] = set()
         forbidden: set[tuple[int, int]] = set()
@@ -1545,24 +2983,52 @@ class Weave:
         matrix: np.ndarray | None = None
         if n <= 1024:
             matrix = np.full((n, n), np.nan, dtype=np.float32)
-            np.fill_diagonal(matrix, 1.0)
+            np.fill_diagonal(matrix, 1.0 if eff_is_equiv else 0.0)
             for (i, j), p in scores.items():
                 matrix[i, j] = p
                 matrix[j, i] = p
 
-        model_probs = [p for k, p in scores.items() if k not in forbidden and k not in forced]
+        model_probs = [p for k, p in scores.items() if k not in forbidden and k not in forced and math.isfinite(p)]
         if precision is not None:
-            thr, _ = calibrated_precision_threshold(model_probs, target_precision=precision, min_threshold=threshold)
+            if eff_is_equiv:
+                thr, _ = calibrated_precision_threshold(model_probs, target_precision=precision, min_threshold=threshold)
+            else:
+                min_thr_strict = math.nextafter(float(threshold), math.inf) if float(threshold) < 1.0 else 1.0
+                c_thr, c_exp = calibrated_precision_threshold(
+                    model_probs, target_precision=precision, min_threshold=min_thr_strict
+                )
+                thr = (
+                    max(float(threshold), math.nextafter(float(c_thr), -math.inf))
+                    if c_exp is not None
+                    else float(c_thr)
+                )
         else:
             thr = float(threshold)
 
-        candidates = sorted(
-            [(i, j, p) for (i, j), p in scores.items() if (i, j) not in forbidden and (p >= thr or (i, j) in forced)],
-            key=lambda x: -x[2],
-        )
-        kept, raw_clusters = _cluster_from_pairs(n, candidates, forced, forbidden, scores=scores, threshold=thr)
+        if eff_is_equiv:
+            candidates = sorted(
+                [
+                    (i, j, p)
+                    for (i, j), p in scores.items()
+                    if (i, j) not in forbidden and math.isfinite(p) and (p >= thr or (i, j) in forced)
+                ],
+                key=lambda x: -x[2],
+            )
+            kept, raw_clusters = _cluster_from_pairs(n, candidates, forced, forbidden, scores=scores, threshold=thr)
+            clusters = [[ids[idx] for idx in grp] for grp in raw_clusters]
+        else:
+            if forced & forbidden:
+                raise ValueError("Contradictory confirmed same/not-same examples.")
+            kept = sorted(
+                [
+                    (i, j, p)
+                    for (i, j), p in scores.items()
+                    if (i, j) not in forbidden and math.isfinite(p) and (p > thr or (i, j) in forced)
+                ],
+                key=lambda x: -x[2],
+            )
+            clusters = []
         exp_prec = float(np.mean([p for _, _, p in kept])) if kept else None
-        clusters = [[ids[idx] for idx in grp] for grp in raw_clusters]
 
         pairs = [
             {"a": ids[i], "b": ids[j], "p": float(p), "a_text": items[i], "b_text": items[j]}
@@ -1570,7 +3036,14 @@ class Weave:
         ]
         review_lo = max(0.15, thr - 0.35)
         review_raw = sorted(
-            [(i, j, p) for (i, j), p in scores.items() if review_lo <= p < thr and (i, j) not in forced and (i, j) not in forbidden],
+            [
+                (i, j, p)
+                for (i, j), p in scores.items()
+                if math.isfinite(p)
+                and (review_lo <= p <= thr if not eff_is_equiv else review_lo <= p < thr)
+                and (i, j) not in forced
+                and (i, j) not in forbidden
+            ],
             key=lambda x: abs(x[2] - 0.5),
         )
         review = [
@@ -1606,6 +3079,7 @@ class Weave:
                 mode=mode,
                 strategy=strategy,
                 refine_fn=_sel_refine if refine_fn is not None else None,
+                is_equivalence=eff_is_equiv,
             )
 
         return Relation(
@@ -1694,6 +3168,7 @@ class Weave:
         max_native_tokens: int | None = None,
         n_passes: int = 3,
         progress: ProgressFn | None = None,
+        is_equivalence: bool | None = None,
     ) -> Relation:
         """Group items that mean the same thing under `criterion` (or `examples`)."""
         t0 = time.perf_counter()
@@ -1704,6 +3179,10 @@ class Weave:
             on=on, id=id, examples=examples, mode=mode, strategy=strategy,
             block_size=block_size, max_native_tokens=max_native_tokens, n_passes=n_passes,
         )
+        if is_equivalence is None:
+            eff_is_equiv = (not _is_non_equivalence_same_criterion(crit)) if self.is_v02 else True
+        else:
+            eff_is_equiv = bool(verify_and_normalize_dag_flag({"is_dag": is_equivalence}))
 
         room_probs: list[tuple[list[int], np.ndarray]] = []
         n_trunc = 0
@@ -1747,10 +3226,12 @@ class Weave:
                 threshold=threshold,
                 precision=precision,
                 hard_clamp=True,
+                calibrated=calibrated,
                 block_size=block_size,
                 max_native_tokens=max_native_tokens,
                 n_passes=n_passes,
                 progress=progress,
+                is_equivalence=eff_is_equiv,
             )
 
         return self._decode_same(
@@ -1770,6 +3251,7 @@ class Weave:
             mode=mode,
             strategy=eff_strategy,
             refine_fn=_refine,
+            is_equivalence=eff_is_equiv,
         )
 
     def _decode_link(
@@ -1800,7 +3282,11 @@ class Weave:
         mode: str,
         strategy: str,
         refine_fn: Callable[[list[tuple[int, int, int]]], Relation] | None,
+        decode: str = "partial",
     ) -> Relation:
+        eff_decode = _validate_link_decode(decode)
+        if precision is not None and eff_decode == "full":
+            raise ValueError("precision target cannot be combined with decode='full'.")
         nl, nr = len(l_items), len(r_items)
         p_mat = p_mat_raw.copy()
         p_unm_l = p_unm_l_raw.copy()
@@ -1840,20 +3326,28 @@ class Weave:
 
         if precision is not None:
             thr, _ = calibrated_precision_threshold(obs_probs, target_precision=precision, min_threshold=threshold)
+            assign_thr = float(threshold)
+            min_prob: float | None = thr
         else:
             thr = float(threshold)
+            assign_thr = thr
+            min_prob = None
 
         chosen = _solve_link_assignment(
-            np.nan_to_num(matrix, nan=-1.0),
+            matrix,
             p_unm_l,
             cardinality,
-            thr,
+            assign_thr,
             forced_pairs,
             forbidden,
+            decode=eff_decode,
+            p_unm_r=p_unm_r,
+            min_prob=min_prob,
         )
         exp_prec = float(np.mean([p for _, _, p in chosen])) if chosen else None
         matched_l = {i for i, _, _ in chosen}
         matched_r = {j for _, j, _ in chosen}
+        chosen_set = {(i, j) for i, j, _ in chosen}
 
         pairs = [
             {"a": l_ids[i], "b": r_ids[j], "p": float(p), "a_text": l_items[i], "b_text": r_items[j]}
@@ -1862,7 +3356,7 @@ class Weave:
         review_lo = max(0.15, thr - 0.35)
         ii, jj = np.where(model_obs_mask & (matrix >= review_lo) & (matrix < thr))
         rev_cands = sorted(
-            [(int(i), int(j), float(matrix[i, j])) for i, j in zip(ii, jj)],
+            [(int(i), int(j), float(matrix[i, j])) for i, j in zip(ii, jj) if (int(i), int(j)) not in chosen_set],
             key=lambda x: abs(x[2] - 0.5),
         )
         review = [
@@ -1908,6 +3402,7 @@ class Weave:
                 mode=mode,
                 strategy=strategy,
                 refine_fn=_sel_refine if refine_fn is not None else None,
+                decode=eff_decode,
             )
 
         return Relation(
@@ -1967,6 +3462,7 @@ class Weave:
         hard_clamp: bool = False,
         calibrated: bool = True,
         bidirectional: bool = False,
+        decode: str = "partial",
         block_size: int = 200,
         max_native_tokens: int | None = None,
         n_passes: int = 3,
@@ -1974,17 +3470,27 @@ class Weave:
     ) -> Relation:
         """Match rows between `left` and `right` (`1:1` Choo-Siow, `n:1`, or `n:m`), leaving non-matches unmatched.
 
+        `decode` controls assignment decoding:
+          - `"partial"` (default): open-world decoding with outside-option abstention and thresholding.
+          - `"full"`: closed-world maximum-cardinality assignment over observed eligible pairs.
+          - `"scores"`: return calibrated matrices and unmatched marginals without hard assignments.
+
         Use `cardinality="n:1"` when each left item maps to at most one primary right source (preserves
         per-row ranking monotonically with raw scores without penalizing shared hub/parent right nodes).
         """
         t0 = time.perf_counter()
         eff_max_tokens = _default_max_native_tokens(self.device) if max_native_tokens is None else int(max_native_tokens)
         eff_in_strategy = _validate_strategy(strategy)
+        eff_decode = _validate_link_decode(decode)
         thr_v = _validate_prob_param("threshold", threshold)
         prec_v = _validate_prob_param("precision", precision, strict_lo=True)
         steps, lat, rec = _resolve_mode(mode, self.model)
         if cardinality not in ("1:1", "n:1", "n:m"):
             raise ValueError(f"Unknown cardinality {cardinality!r}; expected '1:1', 'n:1', or 'n:m'.")
+        if eff_decode == "full" and cardinality == "n:m":
+            raise ValueError("decode='full' is only supported for cardinality='1:1' or 'n:1'.")
+        if prec_v is not None and eff_decode == "full":
+            raise ValueError("precision target cannot be combined with decode='full'.")
 
         l_items, l_ids, l_rows, l_id_col = extract_records(left, on=left_on or on, id=left_id or id)
         r_items, r_ids, r_rows, r_id_col = extract_records(right, on=right_on or on, id=right_id or id)
@@ -2020,6 +3526,9 @@ class Weave:
                 threshold=threshold,
                 precision=precision,
                 hard_clamp=True,
+                calibrated=calibrated,
+                bidirectional=bidirectional,
+                decode=eff_decode,
                 block_size=block_size,
                 max_native_tokens=max_native_tokens,
                 n_passes=n_passes,
@@ -2053,6 +3562,7 @@ class Weave:
                 mode=mode,
                 strategy="native",
                 refine_fn=_refine,
+                decode=eff_decode,
             )
 
         h_len, l_lens, _ = self._item_token_lengths(l_items, "link", crit)
@@ -2250,6 +3760,7 @@ class Weave:
             mode=mode,
             strategy=eff_strategy,
             refine_fn=_refine,
+            decode=eff_decode,
         )
 
     def _decode_order(
@@ -2346,6 +3857,7 @@ class Weave:
         block_size: int = 200,
         max_native_tokens: int | None = None,
         n_passes: int = 3,
+        calibrated: bool = True,
         progress: ProgressFn | None = None,
     ) -> Relation:
         """Rank items from highest to lowest under `criterion` (or `examples`), with Hodge `curl_ratio` diagnostics."""
@@ -2357,7 +3869,7 @@ class Weave:
             auto_blocking=False,
         )
 
-        vc_ord = self.verb_calibration.get("order") if (self.verb_calibration) else None
+        vc_ord = self.verb_calibration.get("order") if (calibrated and self.verb_calibration) else None
         t_ord = max(0.05, float(vc_ord.get("temp", 1.0))) if vc_ord else 1.0
 
         l_sum: dict[tuple[int, int], float] = defaultdict(float)
@@ -2458,6 +3970,7 @@ class Weave:
                 block_size=block_size,
                 max_native_tokens=max_native_tokens,
                 n_passes=n_passes,
+                calibrated=calibrated,
                 progress=progress,
             )
 
@@ -2498,42 +4011,195 @@ class Weave:
         mode: str,
         strategy: str,
         refine_fn: Callable[[list[tuple[int, int, int]]], Relation] | None,
+        is_dag: bool | None = None,
     ) -> Relation:
-        n = len(items)
-        probs_map = {k: float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, v))))) for k, v in logit_means.items()}
-        confirmed = {(i, j): h for i, j, h in hints} if hard_clamp else {}
-        for (i, j), h in confirmed.items():
-            if h == HINT_YES:
-                probs_map[(i, j)] = 1.0
-            elif h == HINT_NO:
-                probs_map[(i, j)] = 0.0
-
-        matrix = np.full((n, n), np.nan, dtype=np.float32) if n <= 1024 else None
-        if matrix is not None:
-            for (gi, gj), p in probs_map.items():
-                matrix[gi, gj] = p
-
-        model_probs = [p for k, p in probs_map.items() if k not in confirmed]
-        if precision is not None:
-            thr, _ = calibrated_precision_threshold(model_probs, target_precision=precision, min_threshold=threshold)
+        tctx = _WEAVE_V02_RUN_CTX.get()
+        if is_dag is None:
+            eff_is_dag = bool(tctx.get("is_dag", False)) if tctx else False
         else:
-            thr = float(threshold)
+            eff_is_dag = bool(is_dag)
+        n = len(items)
 
-        pairs: list[dict[str, Any]] = []
-        review: list[dict[str, Any]] = []
-        rev_lo = max(0.15, thr - 0.30)
-        for (gi, gj), p in probs_map.items():
-            if confirmed.get((gi, gj)) == HINT_NO:
-                continue
-            if p >= thr or confirmed.get((gi, gj)) == HINT_YES:
-                pairs.append({"a": ids[gi], "b": ids[gj], "p": p, "a_text": items[gi], "b_text": items[gj]})
-            elif (gi, gj) not in confirmed and rev_lo <= p < thr:
-                review.append({"a": ids[gi], "b": ids[gj], "p": p, "a_text": items[gi], "b_text": items[gj], "label": ""})
-        pairs.sort(key=lambda e: -e["p"])
-        review.sort(key=lambda e: abs(e["p"] - 0.5))
-        exp_prec = float(np.mean([e["p"] for e in pairs])) if pairs else None
-        total_p = n * (n - 1)
-        coverage = (len(logit_means) / total_p) if total_p > 0 else 1.0
+        if not eff_is_dag and not self.is_v02:
+            probs_map = {k: float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, v))))) for k, v in logit_means.items()}
+            confirmed = {(i, j): h for i, j, h in hints} if hard_clamp else {}
+            for (i, j), h in confirmed.items():
+                if h == HINT_YES:
+                    probs_map[(i, j)] = 1.0
+                elif h == HINT_NO:
+                    probs_map[(i, j)] = 0.0
+
+            matrix = np.full((n, n), np.nan, dtype=np.float32) if n <= 1024 else None
+            if matrix is not None:
+                for (gi, gj), p in probs_map.items():
+                    matrix[gi, gj] = p
+
+            model_probs = [p for k, p in probs_map.items() if k not in confirmed]
+            if precision is not None:
+                thr, _ = calibrated_precision_threshold(model_probs, target_precision=precision, min_threshold=threshold)
+            else:
+                thr = float(threshold)
+
+            pairs: list[dict[str, Any]] = []
+            review: list[dict[str, Any]] = []
+            rev_lo = max(0.15, thr - 0.30)
+            for (gi, gj), p in probs_map.items():
+                if confirmed.get((gi, gj)) == HINT_NO:
+                    continue
+                if p >= thr or confirmed.get((gi, gj)) == HINT_YES:
+                    pairs.append({"a": ids[gi], "b": ids[gj], "p": p, "a_text": items[gi], "b_text": items[gj]})
+                elif (gi, gj) not in confirmed and rev_lo <= p < thr:
+                    review.append({"a": ids[gi], "b": ids[gj], "p": p, "a_text": items[gi], "b_text": items[gj], "label": ""})
+            pairs.sort(key=lambda e: -e["p"])
+            review.sort(key=lambda e: abs(e["p"] - 0.5))
+            exp_prec = float(np.mean([e["p"] for e in pairs])) if pairs else None
+            total_p = n * (n - 1)
+            coverage = (len(logit_means) / total_p) if total_p > 0 else 1.0
+        else:
+            confirmed = {}
+            if hard_clamp and hints:
+                for gi, gj, h in hints:
+                    if 0 <= gi < n and 0 <= gj < n and gi != gj:
+                        confirmed[(gi, gj)] = h
+                if eff_is_dag:
+                    for (gi, gj), h in list(confirmed.items()):
+                        if h == HINT_YES:
+                            if confirmed.get((gj, gi)) == HINT_YES:
+                                raise ValueError(
+                                    f"Contradictory opposing positive DAG hints on ({gi}, {gj}) and ({gj}, {gi})"
+                                )
+                            confirmed[(gj, gi)] = HINT_NO
+
+            z_mat = np.full((n, n), -40.0, dtype=np.float64)
+            obs_mask = np.zeros((n, n), dtype=bool)
+            for (gi, gj), val in logit_means.items():
+                if 0 <= gi < n and 0 <= gj < n and gi != gj:
+                    z_mat[gi, gj] = float(val)
+                    obs_mask[gi, gj] = True
+
+            if eff_is_dag:
+                p_full = compute_deployed_edge_probs(
+                    torch.as_tensor(z_mat, dtype=torch.float64), is_dag=True
+                ).cpu().numpy()
+                ell_full = dag_marginal_logits_fp64(z_mat)
+            else:
+                fin_z = np.isfinite(z_mat)
+                safe_z = np.clip(np.where(fin_z, z_mat, 0.0), -40.0, 40.0)
+                p_full = np.where(fin_z, 1.0 / (1.0 + np.exp(-safe_z)), np.nan)
+                ell_full = z_mat.copy()
+
+            probs_map = {}
+            for (gi, gj) in logit_means:
+                if 0 <= gi < n and 0 <= gj < n and gi != gj:
+                    probs_map[(gi, gj)] = float(p_full[gi, gj])
+            for (gi, gj), h in confirmed.items():
+                if h == HINT_YES:
+                    probs_map[(gi, gj)] = 1.0
+                elif h == HINT_NO:
+                    probs_map[(gi, gj)] = 0.0
+
+            matrix = np.full((n, n), np.nan, dtype=np.float32) if n <= 1024 else None
+            if matrix is not None:
+                sub_half_f32 = np.nextafter(np.float32(0.5), np.float32(0.0))
+                sup_half_f32 = np.nextafter(np.float32(0.5), np.float32(1.0))
+                for (gi, gj), p_val in probs_map.items():
+                    if not math.isfinite(p_val):
+                        matrix[gi, gj] = np.float32(p_val)
+                    else:
+                        p32 = np.float32(p_val)
+                        if (gi, gj) not in confirmed:
+                            if (
+                                eff_is_dag
+                                and math.isfinite(float(z_mat[gi, gj]))
+                                and math.isfinite(float(z_mat[gj, gi]))
+                            ):
+                                z_ij_v = float(z_mat[gi, gj])
+                                z_ji_v = float(z_mat[gj, gi])
+                                win_dag = (z_ij_v > z_ji_v) and (p_val > 0.5)
+                                if (not win_dag) and p32 >= np.float32(0.5):
+                                    p32 = sub_half_f32
+                                elif win_dag and p32 <= np.float32(0.5):
+                                    p32 = sup_half_f32
+                            elif not eff_is_dag:
+                                win_sig = p_val > 0.5
+                                if win_sig and p32 <= np.float32(0.5):
+                                    p32 = sup_half_f32
+                                elif (not win_sig) and p32 >= np.float32(0.5):
+                                    p32 = sub_half_f32
+                        matrix[gi, gj] = p32
+
+            if eff_is_dag:
+                model_probs = [
+                    p
+                    for (gi, gj), p in probs_map.items()
+                    if (gi, gj) not in confirmed
+                    and math.isfinite(p)
+                    and math.isfinite(float(z_mat[gi, gj]))
+                    and math.isfinite(float(z_mat[gj, gi]))
+                    and (float(z_mat[gi, gj]) > float(z_mat[gj, gi]))
+                ]
+            else:
+                model_probs = [p for k, p in probs_map.items() if k not in confirmed and math.isfinite(p)]
+            if precision is not None:
+                min_thr_strict = math.nextafter(float(threshold), math.inf) if float(threshold) < 1.0 else 1.0
+                c_thr, c_exp = calibrated_precision_threshold(
+                    model_probs, target_precision=precision, min_threshold=min_thr_strict
+                )
+                if c_exp is not None:
+                    thr = max(float(threshold), math.nextafter(float(c_thr), -math.inf))
+                else:
+                    thr = float(c_thr)
+            else:
+                thr = float(threshold)
+
+            pairs = []
+            review = []
+            rev_lo = max(0.15, thr - 0.30)
+            for (gi, gj), p_val in probs_map.items():
+                ch = confirmed.get((gi, gj))
+                if ch == HINT_NO:
+                    continue
+                if ch == HINT_YES:
+                    pairs.append({"a": ids[gi], "b": ids[gj], "p": 1.0, "a_text": items[gi], "b_text": items[gj]})
+                    continue
+                if not math.isfinite(p_val):
+                    continue
+                if eff_is_dag:
+                    z_ij = float(z_mat[gi, gj])
+                    z_ji = float(z_mat[gj, gi])
+                    if not (math.isfinite(z_ij) and math.isfinite(z_ji)):
+                        continue
+                    if (z_ij > z_ji) and (p_val > thr):
+                        pairs.append({"a": ids[gi], "b": ids[gj], "p": p_val, "a_text": items[gi], "b_text": items[gj]})
+                    elif rev_lo <= p_val <= thr:
+                        review.append(
+                            {"a": ids[gi], "b": ids[gj], "p": p_val, "a_text": items[gi], "b_text": items[gj], "label": ""}
+                        )
+                else:
+                    if p_val > thr:
+                        pairs.append({"a": ids[gi], "b": ids[gj], "p": p_val, "a_text": items[gi], "b_text": items[gj]})
+                    elif rev_lo <= p_val <= thr:
+                        review.append(
+                            {"a": ids[gi], "b": ids[gj], "p": p_val, "a_text": items[gi], "b_text": items[gj], "label": ""}
+                        )
+            pairs.sort(key=lambda e: -e["p"])
+            review.sort(key=lambda e: abs(e["p"] - 0.5))
+            exp_prec = float(np.mean([e["p"] for e in pairs])) if pairs else None
+            total_p = n * (n - 1)
+            coverage = (len(logit_means) / total_p) if total_p > 0 else 1.0
+
+            if tctx is not None:
+                probs_fp64 = np.where(obs_mask, p_full, 0.0)
+                logits_fp64 = np.where(obs_mask, ell_full, 0.0)
+                for (gi, gj), h in confirmed.items():
+                    if h == HINT_YES:
+                        probs_fp64[gi, gj] = 1.0
+                    elif h == HINT_NO:
+                        probs_fp64[gi, gj] = 0.0
+                np.fill_diagonal(probs_fp64, 0.0)
+                np.fill_diagonal(logits_fp64, 0.0)
+                tctx["last_edge_probs"] = probs_fp64
+                tctx["last_edge_logits"] = logits_fp64
 
         def _select(new_thr: float | None, new_prec: float | None) -> Relation:
             t_v = _validate_prob_param("threshold", new_thr if new_thr is not None else threshold)
@@ -2563,6 +4229,7 @@ class Weave:
                 mode=mode,
                 strategy=strategy,
                 refine_fn=_sel_refine if refine_fn is not None else None,
+                is_dag=eff_is_dag,
             )
 
         return Relation(
@@ -2608,109 +4275,245 @@ class Weave:
         max_native_tokens: int | None = None,
         n_passes: int = 3,
         progress: ProgressFn | None = None,
+        is_dag: bool = False,
+        role_binding: bool | None = None,
     ) -> Relation:
         """Predict an asymmetric directed graph (`A -> B`) under `criterion` (or `examples`)."""
         t0 = time.perf_counter()
+        eff_is_dag = verify_and_normalize_dag_flag({"mode": "edge", "is_dag": is_dag})
         thr_v = _validate_prob_param("threshold", threshold)
         prec_v = _validate_prob_param("precision", precision, strict_lo=True)
-        items, ids, rows, id_col, hints, crit, rooms, eff_strategy, steps, lat, rec = self._prepare_1side(
-            "edge", data, criterion,
-            on=on, id=id, examples=examples, mode=mode, strategy=strategy,
-            block_size=block_size, max_native_tokens=max_native_tokens, n_passes=n_passes,
-        )
 
-        room_edge_logits: list[tuple[list[int], np.ndarray]] = []
-        n_trunc = 0
-        for r_idx, room in enumerate(rooms):
-            lmap = {g: l for l, g in enumerate(room)}
-            l_hints = [(lmap[i], lmap[j], h) for i, j, h in hints if i in lmap and j in lmap and i != j]
-            out, tr = self._run_packed(
-                {"mode": "edge", "criterion": crit, "items": [items[g] for g in room], "hints": l_hints},
-                steps=steps,
-                enable_latent_loop=lat,
-                enable_matrix_recycle=rec,
+        if role_binding is True and not self.has_role_binder:
+            raise RuntimeError(
+                "role_binding=True requested, but no edge role binder sidecar is loaded on this Weave instance."
             )
-            n_trunc += tr
-            m = len(room)
-            if "edge_logits" in out:
-                el = out["edge_logits"][0, :m, :m].float().cpu().numpy()
-            else:
-                el = _probs_to_logits(out["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
-            if str(mode).lower().strip() == "auto" and 3 <= m <= 200 and getattr(self.model, "loop_bridge", None) is not None:
-                if _room_edge_open_wedge_gap(el) > 0.08:
-                    out_d, _ = self._run_packed(
-                        {"mode": "edge", "criterion": crit, "items": [items[g] for g in room], "hints": l_hints},
-                        steps=2,
-                        enable_latent_loop=False,
-                        enable_matrix_recycle=True,
-                    )
-                    el = (
-                        out_d["edge_logits"][0, :m, :m].float().cpu().numpy()
-                        if "edge_logits" in out_d
-                        else _probs_to_logits(out_d["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
-                    )
-            if reverse_ensemble and m >= 2:
-                rev_hints = [(m - 1 - i, m - 1 - j, h) for i, j, h in l_hints]
-                out_r, tr_r = self._run_packed(
-                    {"mode": "edge", "criterion": crit, "items": [items[g] for g in reversed(room)], "hints": rev_hints},
+        if role_binding is not None:
+            eff_role_binding = bool(role_binding)
+        else:
+            eff_role_binding = bool(
+                self.has_role_binder
+                and self._role_binder_mode == "calibrated"
+                and isinstance(self._role_binder_policy, Mapping)
+                and self._role_binder_policy.get("activation") == "automatic"
+            )
+
+        use_v02_edge_path = bool(self.is_v02 or eff_is_dag)
+        prev_ctx = _WEAVE_V02_RUN_CTX.get()
+        tok: contextvars.Token[dict[str, Any] | None] | None = None
+        next_ctx: dict[str, Any] | None = None
+        if use_v02_edge_path:
+            next_ctx = dict(prev_ctx) if prev_ctx else {}
+            next_ctx["is_dag"] = eff_is_dag
+            next_ctx["raw_edge_logits_for_tiling"] = True
+            next_ctx["role_binding_eligible"] = False
+            tok = _WEAVE_V02_RUN_CTX.set(next_ctx)
+
+        try:
+            items, ids, rows, id_col, hints, crit, rooms, eff_strategy, steps, lat, rec = self._prepare_1side(
+                "edge", data, criterion,
+                on=on, id=id, examples=examples, mode=mode, strategy=strategy,
+                block_size=block_size, max_native_tokens=max_native_tokens, n_passes=n_passes,
+            )
+
+            is_tiled = (eff_strategy != "native") or (len(rooms) != 1) or (len(rooms[0]) != len(items))
+            mode_norm = str(mode).lower().strip()
+            bb_param_dt = next(
+                (p.dtype for p in self.model.backbone.parameters() if p.is_floating_point()),
+                torch.float32,
+            )
+            precision_ok = True
+            if self.device.type == "cuda":
+                if bb_param_dt == torch.float16:
+                    precision_ok = False
+                elif bb_param_dt == torch.bfloat16 and not bool(torch.cuda.is_bf16_supported()):
+                    precision_ok = False
+            elif self.device.type not in ("cpu", "mps"):
+                precision_ok = False
+
+            bypass_reason: str | None = None
+            if eff_role_binding and self.has_role_binder and self._role_binder_mode == "calibrated":
+                if not eff_is_dag:
+                    bypass_reason = "non_dag"
+                elif eff_strategy != "native":
+                    bypass_reason = f"non_native_strategy:{eff_strategy}"
+                elif is_tiled:
+                    bypass_reason = "tiled"
+                elif len(hints) > 0:
+                    bypass_reason = "hints_present"
+                elif reverse_ensemble:
+                    bypass_reason = "reverse_ensemble"
+                elif steps != 1 or mode_norm != "fast":
+                    bypass_reason = f"non_single_pass_mode:{mode_norm}"
+                elif not precision_ok:
+                    bypass_reason = f"unsupported_precision:{self.device.type}:{bb_param_dt}"
+            self._last_role_binder_bypass_reason = bypass_reason
+            if next_ctx is not None:
+                next_ctx["role_binding_eligible"] = bool(
+                    eff_role_binding
+                    and self.has_role_binder
+                    and self._role_binder_mode == "calibrated"
+                    and bypass_reason is None
+                )
+
+            room_edge_logits: list[tuple[list[int], np.ndarray]] = []
+            n_trunc = 0
+            for r_idx, room in enumerate(rooms):
+                lmap = {g: l for l, g in enumerate(room)}
+                l_hints = [(lmap[i], lmap[j], h) for i, j, h in hints if i in lmap and j in lmap and i != j]
+                blk: dict[str, Any] = {
+                    "mode": "edge",
+                    "criterion": crit,
+                    "items": [items[g] for g in room],
+                    "hints": l_hints,
+                }
+                if use_v02_edge_path:
+                    blk["is_dag"] = eff_is_dag
+                out, tr = self._run_packed(
+                    blk,
                     steps=steps,
                     enable_latent_loop=lat,
                     enable_matrix_recycle=rec,
                 )
-                n_trunc += tr_r
-                el_r = (
-                    out_r["edge_logits"][0, :m, :m].float().cpu().numpy()
-                    if "edge_logits" in out_r
-                    else _probs_to_logits(out_r["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
+                n_trunc += tr
+                m = len(room)
+                if use_v02_edge_path:
+                    if "edge_logits" in out:
+                        el = out["edge_logits"][0, :m, :m].detach().cpu().to(dtype=torch.float64).numpy()
+                    else:
+                        el = _probs_to_logits(out["edge_probs"][0, :m, :m].detach().float().cpu().numpy()).astype(np.float64)
+                else:
+                    if "edge_logits" in out:
+                        el = out["edge_logits"][0, :m, :m].float().cpu().numpy()
+                    else:
+                        el = _probs_to_logits(out["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
+                if (
+                    str(mode).lower().strip() == "auto"
+                    and 3 <= m <= 200
+                    and getattr(self.model, "loop_bridge", None) is not None
+                    and np.all(np.isfinite(el))
+                ):
+                    if _room_edge_open_wedge_gap(el) > 0.08:
+                        out_d, _ = self._run_packed(
+                            blk,
+                            steps=2,
+                            enable_latent_loop=False,
+                            enable_matrix_recycle=True,
+                        )
+                        if use_v02_edge_path:
+                            el = (
+                                out_d["edge_logits"][0, :m, :m].detach().cpu().to(dtype=torch.float64).numpy()
+                                if "edge_logits" in out_d
+                                else _probs_to_logits(out_d["edge_probs"][0, :m, :m].detach().float().cpu().numpy()).astype(np.float64)
+                            )
+                        else:
+                            el = (
+                                out_d["edge_logits"][0, :m, :m].float().cpu().numpy()
+                                if "edge_logits" in out_d
+                                else _probs_to_logits(out_d["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
+                            )
+                if reverse_ensemble and m >= 2:
+                    rev_hints = [(m - 1 - i, m - 1 - j, h) for i, j, h in l_hints]
+                    rev_blk: dict[str, Any] = {
+                        "mode": "edge",
+                        "criterion": crit,
+                        "items": [items[g] for g in reversed(room)],
+                        "hints": rev_hints,
+                    }
+                    if use_v02_edge_path:
+                        rev_blk["is_dag"] = eff_is_dag
+                    out_r, tr_r = self._run_packed(
+                        rev_blk,
+                        steps=steps,
+                        enable_latent_loop=lat,
+                        enable_matrix_recycle=rec,
+                    )
+                    n_trunc += tr_r
+                    if use_v02_edge_path:
+                        el_r = (
+                            out_r["edge_logits"][0, :m, :m].detach().cpu().to(dtype=torch.float64).numpy()
+                            if "edge_logits" in out_r
+                            else _probs_to_logits(out_r["edge_probs"][0, :m, :m].detach().float().cpu().numpy()).astype(np.float64)
+                        )
+                    else:
+                        el_r = (
+                            out_r["edge_logits"][0, :m, :m].float().cpu().numpy()
+                            if "edge_logits" in out_r
+                            else _probs_to_logits(out_r["edge_probs"][0, :m, :m].float().cpu().numpy()).astype(np.float32)
+                        )
+                    el = 0.5 * (el + el_r[::-1, ::-1])
+                room_edge_logits.append((room, el))
+                if progress:
+                    progress(r_idx + 1, len(rooms))
+
+            if use_v02_edge_path:
+                z_agg, obs_mask = _aggregate_edge_tiles_preserve_nonfinite(len(items), room_edge_logits)
+                obs_i, obs_j = np.nonzero(obs_mask)
+                logit_means: dict[tuple[int, int], float] = {}
+                for gi_v, gj_v in zip(obs_i.tolist(), obs_j.tolist()):
+                    raw_v = float(z_agg[gi_v, gj_v])
+                    if math.isfinite(raw_v):
+                        logit_means[(gi_v, gj_v)] = self._calibrate_binary_logit(raw_v, "edge", calibrated=calibrated)
+                    else:
+                        logit_means[(gi_v, gj_v)] = raw_v
+            else:
+                raw_logit_means, _ = _aggregate_edge_rooms(len(items), room_edge_logits, input_is_probs=False)
+                logit_means = {
+                    k: self._calibrate_binary_logit(v, "edge", calibrated=calibrated)
+                    for k, v in raw_logit_means.items()
+                }
+            snap = list(rows) if rows is not None else list(items)
+
+            def _refine(new_hints: list[tuple[int, int, int]]) -> Relation:
+                return self.edge(
+                    snap,
+                    criterion=criterion,
+                    on=on,
+                    id=id,
+                    examples=[(ids[i], ids[j], HINT_TO_LABEL[h]) for i, j, h in new_hints],
+                    mode=mode,
+                    strategy=strategy,
+                    threshold=threshold,
+                    precision=precision,
+                    hard_clamp=True,
+                    calibrated=calibrated,
+                    reverse_ensemble=reverse_ensemble,
+                    block_size=block_size,
+                    max_native_tokens=max_native_tokens,
+                    n_passes=n_passes,
+                    progress=progress,
+                    is_dag=eff_is_dag,
+                    role_binding=role_binding,
                 )
-                el = 0.5 * (el + el_r[::-1, ::-1])
-            room_edge_logits.append((room, el))
-            if progress:
-                progress(r_idx + 1, len(rooms))
 
-        raw_logit_means, _ = _aggregate_edge_rooms(len(items), room_edge_logits, input_is_probs=False)
-        logit_means = {
-            k: self._calibrate_binary_logit(v, "edge", calibrated=calibrated)
-            for k, v in raw_logit_means.items()
-        }
-        snap = list(rows) if rows is not None else list(items)
-
-        def _refine(new_hints: list[tuple[int, int, int]]) -> Relation:
-            return self.edge(
-                snap,
-                criterion=criterion,
-                on=on,
-                id=id,
-                examples=[(ids[i], ids[j], HINT_TO_LABEL[h]) for i, j, h in new_hints],
+            rel = self._decode_edge(
+                items=items,
+                ids=ids,
+                rows=rows,
+                id_col=id_col,
+                crit=crit,
+                logit_means=logit_means,
+                hints=hints,
+                hard_clamp=hard_clamp,
+                threshold=thr_v if thr_v is not None else 0.50,
+                precision=prec_v,
+                rooms=len(rooms),
+                truncated=n_trunc,
+                latency_ms=1000.0 * (time.perf_counter() - t0),
                 mode=mode,
-                strategy=strategy,
-                threshold=threshold,
-                precision=precision,
-                hard_clamp=True,
-                block_size=block_size,
-                max_native_tokens=max_native_tokens,
-                n_passes=n_passes,
-                progress=progress,
+                strategy=eff_strategy,
+                refine_fn=_refine,
+                is_dag=eff_is_dag,
             )
-
-        return self._decode_edge(
-            items=items,
-            ids=ids,
-            rows=rows,
-            id_col=id_col,
-            crit=crit,
-            logit_means=logit_means,
-            hints=hints,
-            hard_clamp=hard_clamp,
-            threshold=thr_v if thr_v is not None else 0.50,
-            precision=prec_v,
-            rooms=len(rooms),
-            truncated=n_trunc,
-            latency_ms=1000.0 * (time.perf_counter() - t0),
-            mode=mode,
-            strategy=eff_strategy,
-            refine_fn=_refine,
-        )
+            if prev_ctx is not None and next_ctx is not None:
+                if "last_edge_probs" in next_ctx:
+                    prev_ctx["last_edge_probs"] = next_ctx["last_edge_probs"]
+                if "last_edge_logits" in next_ctx:
+                    prev_ctx["last_edge_logits"] = next_ctx["last_edge_logits"]
+            return rel
+        finally:
+            if tok is not None:
+                _WEAVE_V02_RUN_CTX.reset(tok)
 
     def _decode_stance(
         self,
@@ -3051,9 +4854,26 @@ class Weave:
                         pl_c = out_c["edge_presence_logits"][0, :mc, :mc].float().cpu().numpy()
                         sl_c = out_c["edge_sign_logits"][0, :mc, :mc].float().cpu().numpy()
                         idx_c = np.asarray(comp, dtype=np.intp)
-                        pl_mat[np.ix_(idx_c, idx_c)] = pl_c
-                        sl_mat[np.ix_(idx_c, idx_c)] = sl_c
-                        obs[np.ix_(idx_c, idx_c)] = ~np.eye(mc, dtype=bool)
+                        sub_ix = np.ix_(idx_c, idx_c)
+                        off_diag = ~np.eye(mc, dtype=bool)
+                        if mc <= 4:
+                            # Prevent small topic clusters from collapsing engaged full-room pairs
+                            # to neutral while preserving polarity refinements and neutral rescues.
+                            obs_full = obs[sub_ix]
+                            pl_full = pl_mat[sub_ix]
+                            sl_full = sl_mat[sub_ix]
+                            neutral_collapse = (
+                                off_diag
+                                & obs_full
+                                & np.isfinite(pl_full)
+                                & (pl_full > 0.0)
+                                & ((~np.isfinite(pl_c)) | (pl_c <= 0.0))
+                            )
+                            pl_c = np.where(neutral_collapse, pl_full, pl_c)
+                            sl_c = np.where(neutral_collapse & np.isfinite(sl_full), sl_full, sl_c)
+                        pl_mat[sub_ix] = pl_c
+                        sl_mat[sub_ix] = sl_c
+                        obs[sub_ix] = off_diag
         if symmetric and n > 0:
             both = obs & obs.T
             pl_mat = np.where(both, 0.5 * (pl_mat + pl_mat.T), pl_mat)
@@ -3083,11 +4903,11 @@ class Weave:
                 cands.sort(key=lambda x: x[0])
                 picks = cands[: int(refine_max_pairs)]
                 picks.sort(key=lambda x: len(items[x[1]]) + len(items[x[2]]))
-                n2_cal_cfg = (self.signed_calibration or {}).get("n2") or (self.signed_calibration or {}).get("graph") or {}
-                pt2 = float(n2_cal_cfg.get("pres_temp", 1.0)) if calibrated else 1.0
-                pb2 = float(n2_cal_cfg.get("pres_bias", 0.0)) if calibrated else 0.0
-                st2 = float(n2_cal_cfg.get("sign_temp", 1.0)) if calibrated else 1.0
-                sb2 = float(n2_cal_cfg.get("sign_bias", 0.0)) if calibrated else 0.0
+                ps2, pb2, ss2, sb2 = (
+                    self._resolve_signed_cal_params(is_n2=True)
+                    if calibrated
+                    else (1.0, 0.0, 1.0, 0.0)
+                )
                 for s0 in range(0, len(picks), 32):
                     ch = picks[s0 : s0 + 32]
                     ch_blocks = [
@@ -3106,8 +4926,8 @@ class Weave:
                     for bi, (_, gi, gj) in enumerate(ch):
                         pm_2 = 0.5 * (float(p_all[bi, 0, 1]) + float(p_all[bi, 1, 0]))
                         sm_2 = 0.5 * (float(s_all[bi, 0, 1]) + float(s_all[bi, 1, 0]))
-                        pp_2 = float(1.0 / (1.0 + math.exp(-max(-25.0, min(25.0, pm_2 / pt2 + pb2)))))
-                        ps_2 = float(1.0 / (1.0 + math.exp(-max(-25.0, min(25.0, sm_2 / st2 + sb2)))))
+                        pp_2 = float(1.0 / (1.0 + math.exp(-max(-25.0, min(25.0, pm_2 * ps2 + pb2)))))
+                        ps_2 = float(1.0 / (1.0 + math.exp(-max(-25.0, min(25.0, sm_2 * ss2 + sb2)))))
                         p_vec = np.array([pp_2 * ps_2, pp_2 * (1.0 - ps_2), 1.0 - pp_2], dtype=np.float32)
                         probs[gi, gj] = p_vec
                         probs[gj, gi] = p_vec
@@ -3192,17 +5012,20 @@ class Weave:
         if not items:
             raise ValueError("index() requires at least one reference item.")
         task_mode = "signed_edge" if verb == "stance" else verb
-        cache = self.model.precompute_lower_item_cache(
-            self.tokenizer,
-            mode=task_mode,
-            criterion=criterion,
-            items=items,
-            max_header_tokens=self.max_header_tokens,
-            max_item_tokens=self.max_item_tokens,
-            pool_token_id=self.pool_token_id,
-            batch_size=min(16, len(items)),
-            offload_cpu=(len(items) > 512),
-        )
+        if self.is_v02:
+            cache: dict[str, Any] = {}
+        else:
+            cache = self.model.precompute_lower_item_cache(
+                self.tokenizer,
+                mode=task_mode,
+                criterion=criterion,
+                items=items,
+                max_header_tokens=self.max_header_tokens,
+                max_item_tokens=self.max_item_tokens,
+                pool_token_id=self.pool_token_id,
+                batch_size=min(16, len(items)),
+                offload_cpu=(len(items) > 512),
+            )
         return Index(
             self,
             cache,
@@ -3234,9 +5057,31 @@ class Weave:
         all_ids = idx_obj.ids + new_ids
         n_all = len(all_items)
 
-        if n_all > 200:
+        if (not self.is_v02) and n_all > 200:
             fn = getattr(self, idx_obj.verb)
-            return fn(all_items, idx_obj.criterion, mode=mode, threshold=threshold) if idx_obj.verb != "order" else fn(all_items, idx_obj.criterion, mode=mode)
+            return (
+                fn(all_items, idx_obj.criterion, mode=mode, threshold=threshold)
+                if idx_obj.verb != "order"
+                else fn(all_items, idx_obj.criterion, mode=mode)
+            )
+
+        if self.is_v02:
+            fn = getattr(self, idx_obj.verb)
+            if idx_obj._id_col is not None or all_ids != list(range(n_all)):
+                id_key = idx_obj._id_col or "_weave_id"
+                text_key = "_weave_text" if id_key != "_weave_text" else "_weave_item_text"
+                data_in: Any = [{id_key: aid, text_key: txt} for aid, txt in zip(all_ids, all_items)]
+                kw_in: dict[str, Any] = {"on": text_key, "id": id_key, "mode": mode}
+                if idx_obj.verb != "order":
+                    kw_in["threshold"] = threshold
+                rel = fn(data_in, idx_obj.criterion, **kw_in)
+                rel._rows = None
+                rel._id_col = idx_obj._id_col
+                return rel
+            kw_in = {"mode": mode}
+            if idx_obj.verb != "order":
+                kw_in["threshold"] = threshold
+            return fn(all_items, idx_obj.criterion, **kw_in)
 
         if n_all <= 4 and getattr(self.model.cfg, "dialable_cross_start", False):
             out, n_trunc = self._run_packed(
